@@ -1,4 +1,4 @@
-# HA Crash Monitor · 0.1.0
+# HA Crash Monitor · 0.2.0
 
 Lichtgewicht diagnose-app voor Home Assistant OS (amd64/arm64). De app verzamelt Linux-hostmetingen onafhankelijk van Home Assistant Core. Het dashboard wordt via de beveiligde Home Assistant Ingress aangeboden; als Core niet bereikbaar is, kan het dashboard ook onbereikbaar zijn terwijl de metingen doorgaan. Bij uitval van de gehele host stopt ook de monitor.
 
@@ -28,3 +28,11 @@ Lichtgewicht diagnose-app voor Home Assistant OS (amd64/arm64). De app verzamelt
 - Controleer of een normaal actieve camera een FFmpeg-proces toont als zij FFmpeg gebruikt. Geen FFmpeg is ook mogelijk.
 - Stop de app netjes en start opnieuw. Controleer of bestaande historie blijft staan. Forceer geen crash en maak geen kunstmatig RAM-tekort op de productiehost.
 - Open CSV en JSON van een eventuele gebeurtenis. Een OOM-melding kan al uit eerdere hostlogs komen; een leeg meetvenster bij oude gebeurtenissen is normaal.
+
+## 0.2.0 — instellingen en opslag
+
+Behoudt slug en /data/monitor.sqlite3. Maak voor de update een app-back-up. Stel public_url in op je eigen HTTPS-adres; laat leeg om uit te schakelen. Geen URL of token wordt naar GitHub of andere diensten gestuurd door de monitor; alleen de geconfigureerde HTTP-doelen worden bevraagd. Lokale URL is aanpasbaar. HTTP 2xx/3xx betekent bereikbaar, geen succesvolle login; 4xx/5xx is een foutstatus, niet automatisch een Cloudflare-storing. DNS/TLS/timeouts zijn aparte categorieën. Geen redirects, geen authenticatie voor publieke probes, geen onbewerkte HTML-export. Supervisor default-role en Core API toegang zijn toegevoegd; het Core-token heeft bredere mogelijkheden dan de uitsluitend leesgerichte code gebruikt. Geen Docker-socket. Cloudflared-logindicaties zijn afhankelijk van journald; geen gegarandeerde tunnelstatus of volledige add-onlogs. Container-RSS is een schatting per cgroup-ID, geen exacte add-onnaam of uniek geheugen. SSD-latentie komt uit Linux diskstats, geen SMART. Temperatuur is hoogste zichtbare thermal/hwmon, niet gegarandeerd CPU.
+
+retention_days blijft behouden (standaard 7, maximaal 14); archive_days standaard 90. Volledige verlopen UTC-uren worden in batches van 48 gecomprimeerd en transactioneel naar archive + hourly geschreven. Uurgemiddelden blijven zolang het budget ruimte biedt. Tot 1000 gecomprimeerde gebeurtenissen, belangrijke rapporten hebben voorrang; de lijst toont maximaal 150. max_storage_mib standaard 1024; SQLite paginabudget met 32 MiB marge, geen automatische VACUUM op oude DB. WAL en een reeds grotere DB kunnen fysieke limiet overschrijden; dashboard toont fysiek en logisch gebruik. Opslagdruk kan oude normale metingen verwijderen; bij min_free_mib (standaard 2048) pauzeert opslag van metingen. Historische aggregatie is geen onbeperkte garantie; oude data die 0.1.0 al verwijderde is niet terughaalbaar. Archiefdownloads in dashboard bij de laatste 48 uurarchieven; /api/hourly geeft maximaal een jaar samenvattingen.
+
+Extern: draai op een andere continu ingeschakelde computer: python ha_crash_monitor/diagnostics.py --public https://jouw-domein --local http://HA-LAN-IP:8123/ . Laat --local weg als de machine buiten het LAN staat. JSONL wordt lokaal geroteerd (maximaal ongeveer 35 MiB); geen nieuwe poort op HA. Externe monitor moet apart geïnstalleerd worden. Geen automatisch ingrijpen of herstart van Core.

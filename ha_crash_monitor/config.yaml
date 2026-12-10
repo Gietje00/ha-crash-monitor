@@ -1,5 +1,5 @@
 name: HA Crash Monitor
-version: '0.1.0'
+version: '0.2.0'
 slug: ha_crash_monitor
 description: Lightweight host and FFmpeg diagnostics with persistent crash reports
 arch:
@@ -14,13 +14,28 @@ panel_icon: mdi:shield-search
 panel_title: Crash Monitor
 host_pid: true
 journald: true
+hassio_api: true
+hassio_role: default
+homeassistant_api: true
 options:
   interval_seconds: 10
   retention_days: 7
   ffmpeg_warning_mib: 512
   memory_warning_percent: 90
+  max_storage_mib: 1024
+  min_free_mib: 2048
+  archive_days: 90
+  public_url: ''
+  local_url: 'http://homeassistant:8123/'
+  supervisor_probe: true
 schema:
   interval_seconds: int(5,60)
   retention_days: int(1,14)
   ffmpeg_warning_mib: int(128,8192)
   memory_warning_percent: int(70,99)
+  max_storage_mib: int(256,10240)
+  min_free_mib: int(512,16384)
+  archive_days: int(7,365)
+  public_url: str?
+  local_url: str?
+  supervisor_probe: bool

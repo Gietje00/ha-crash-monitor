@@ -16,6 +16,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
+import sys
+sys.path.insert(0, str(Path(__file__).parent))
+import diagnostics as diag
 
 LOG = logging.getLogger('crash-monitor')
 ROOT = Path(__file__).parent
@@ -81,6 +84,8 @@ class Sampler:
     def __init__(self, data, proc=Path('/proc'), sys=Path('/sys')):
         self.data, self.proc, self.sys = Path(data), Path(proc), Path(sys)
         self.previous = {}; self.last_cpu = None; self.last_mono = None
+        self.hardware = diag.Hardware(self.proc,self.sys)
+        self.process_cache = None; self.process_at = 0
     def collect(self):
         now, mono = time.time(), time.monotonic()
         s = meminfo(self.proc)
@@ -100,8 +105,9 @@ class Sampler:
             s['uptime_s'] = None
         du = shutil.disk_usage(self.data)
         s.update(disk_total=du.total, disk_free=du.free, disk_pct=pct(du.used,du.total))
+        s.update(self.hardware.collect(mono))
         temperatures = []
-        for path in self.sys.glob('class/thermal/thermal_zone*/temp'):
+        for path in list(self.sys.glob('class/thermal/thermal_zone*/temp')) + list(self.sys.glob('class/hwmon/hwmon*/temp*_input')):
             try:
                 value = int(read(path))/1000
                 if -20 < value < 150:
@@ -109,6 +115,9 @@ class Sampler:
             except ValueError:
                 pass
         s['temperature_c'] = round(max(temperatures),1) if temperatures else None
+        if self.process_cache is not None and mono-self.process_at<30:
+            s.update(self.process_cache); s['process_age_s']=round(mono-self.process_at,1)
+            return s
         processes, ffmpeg, current = [], [], {}
         count = unread = 0
         for path in self.proc.iterdir():
@@ -134,22 +143,39 @@ class Sampler:
         if not s['host_pid_visible']:
             s['ffmpeg_rss_mib'] = None
             s['ffmpeg_count'] = None
+        groups={}
+        for rss,pid,name,cpu,path,start in processes:
+            cid=group(path)
+            if not cid: continue
+            item=groups.setdefault(cid,{'container_id':cid,'rss_mib':0,'cpu_pct':0,'processes':0})
+            item['rss_mib']+=rss/MIB; item['cpu_pct']+=(cpu or 0); item['processes']+=1
+        s['containers']=sorted(groups.values(),key=lambda x:x['rss_mib'],reverse=True)[:32] if s['host_pid_visible'] else []
+        s['top_cpu']=[render(p) for p in sorted(processes,key=lambda p:p[3] or 0,reverse=True)[:12]] if s['host_pid_visible'] else []
+        self.process_cache={k:s[k] for k in ('process_count','unread_processes','top','ffmpeg','ffmpeg_count','ffmpeg_rss_mib','containers','top_cpu')}; self.process_at=mono
+        s['process_age_s']=0
         return s
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, max_mib=1024, reserve_mib=2048, archive_days=90):
         self.path = str(path)
+        self.max_mib=max_mib; self.reserve_mib=reserve_mib; self.archive_days=archive_days
         with self.connect() as c:
             c.execute('PRAGMA journal_mode=WAL')
             c.executescript('''CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE, report BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
-            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);''')
+            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS archive(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS hourly(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload TEXT NOT NULL);''')
     def connect(self):
         c = sqlite3.connect(self.path, timeout=5)
         c.execute('PRAGMA busy_timeout=5000')
         c.execute('PRAGMA synchronous=FULL')
+        # Reserve WAL/headroom; SQLite cannot shrink an already oversized legacy DB here.
+        page=c.execute('PRAGMA page_size').fetchone()[0]
+        c.execute('PRAGMA max_page_count='+str(max(256,(self.max_mib*MIB-32*MIB)//page)))
+        c.execute('PRAGMA journal_size_limit=8388608')
         return c
     def get(self,key,default=None):
         with self.connect() as c:
@@ -158,6 +184,14 @@ class Store:
     def set(self,key,value):
         with self.connect() as c:
             c.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',(key,compact(value)))
+    def storage(self):
+        physical=sum(Path(self.path+suffix).stat().st_size for suffix in ('','-wal','-shm') if Path(self.path+suffix).exists())
+        with self.connect() as c:
+            page=c.execute('PRAGMA page_size').fetchone()[0]; used=(c.execute('PRAGMA page_count').fetchone()[0]-c.execute('PRAGMA freelist_count').fetchone()[0])*page
+            archived=c.execute('SELECT COUNT(*) FROM archive').fetchone()[0]; hourly=c.execute('SELECT COUNT(*) FROM hourly').fetchone()[0]
+        return {'physical_bytes':physical,'used_bytes':used,'max_bytes':self.max_mib*MIB,'free_bytes':shutil.disk_usage(Path(self.path).parent).free,'reserve_bytes':self.reserve_mib*MIB,'archive_hours':archived,'hourly_hours':hourly}
+    def writable(self):
+        return shutil.disk_usage(Path(self.path).parent).free>self.reserve_mib*MIB
     def sample(self,s):
         with self.connect() as c:
             c.execute('INSERT INTO samples(ts,payload) VALUES (?,?)',(s['ts'],compact(s)))
@@ -175,8 +209,16 @@ class Store:
         with self.connect() as c:
             rows=c.execute('''SELECT MIN(ts), MAX(json_extract(payload,'$.ram_pct')), MAX(json_extract(payload,'$.swap_pct')), MAX(json_extract(payload,'$.cpu_pct')), MAX(json_extract(payload,'$.ffmpeg_rss_mib')) FROM samples WHERE ts BETWEEN ? AND ? GROUP BY (ts / ?) ORDER BY 1''',(begin,end,bucket)).fetchall()
         return [{'ts':r[0],'ram_pct':r[1],'swap_pct':r[2],'cpu_pct':r[3],'ffmpeg_rss_mib':r[4]} for r in rows]
+    def aggregates(self,begin,end):
+        with self.connect() as c:
+            rows=c.execute('SELECT hour,count,payload FROM hourly WHERE hour BETWEEN ? AND ? ORDER BY hour',(begin,end)).fetchall()
+        return [{'ts':h,'count':n,**json.loads(p)} for h,n,p in rows]
+    def archived(self,hour):
+        with self.connect() as c:
+            row=c.execute('SELECT payload FROM archive WHERE hour=?',(hour,)).fetchone()
+        return row[0] if row else None
     def csv_export(self,begin,end):
-        cols=['ts','ram_pct','ram_total','ram_available','swap_pct','swap_total','cpu_pct','temperature_c','disk_pct','ffmpeg_count','ffmpeg_rss_mib']
+        cols=['ts','ram_pct','ram_total','ram_available','swap_pct','swap_total','cpu_pct','temperature_c','disk_pct','ffmpeg_count','ffmpeg_rss_mib','uptime_s','iowait_pct','swap_in_kib_s','swap_out_kib_s','memory_psi_avg10','io_psi_avg10','disk_read_kib_s','disk_write_kib_s','disk_read_await_ms','disk_write_await_ms','disk_busy_pct','process_age_s']
         out=io.StringIO(); writer=csv.writer(out); writer.writerow(cols)
         fields=','.join(['ts']+["json_extract(payload,'$."+col+"')" for col in cols[1:]])
         with self.connect() as c:
@@ -202,17 +244,42 @@ class Store:
             row=c.execute('SELECT report FROM events WHERE id=?',(id,)).fetchone()
         return gzip.decompress(row[0]) if row else None
     def prune(self,now,days):
+        # Archive complete UTC hours transactionally, bounded work per maintenance pass.
+        cutoff=((now-days*86400)//3600)*3600
         with self.connect() as c:
-            c.execute('DELETE FROM samples WHERE ts < ?',(now-days*86400,))
-            c.execute('DELETE FROM samples WHERE id < (SELECT COALESCE(MAX(id),0)-120000 FROM samples)')
-            c.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY ts DESC,id DESC LIMIT 150)')
+            hours=c.execute('SELECT DISTINCT (ts/3600)*3600 FROM samples WHERE ts < ? ORDER BY 1 LIMIT 48',(cutoff,)).fetchall()
+        for (hour,) in hours:
+            with self.connect() as c:
+                c.execute('BEGIN IMMEDIATE')
+                rows=c.execute('SELECT payload FROM samples WHERE ts>=? AND ts<? ORDER BY ts,id',(hour,hour+3600)).fetchall()
+                if not rows: continue
+                samples=[json.loads(r[0]) for r in rows]
+                old=c.execute('SELECT payload FROM archive WHERE hour=?',(hour,)).fetchone()
+                if old: samples=json.loads(gzip.decompress(old[0]))+samples
+                summary=diag.summarize(samples)
+                c.execute('INSERT OR REPLACE INTO hourly VALUES (?,?,?)',(hour,len(samples),compact(summary)))
+                c.execute('INSERT OR REPLACE INTO archive VALUES (?,?,?)',(hour,len(samples),gzip.compress(compact(samples).encode(),compresslevel=3)))
+                c.execute('DELETE FROM samples WHERE ts>=? AND ts<?',(hour,hour+3600))
+        with self.connect() as c:
+            c.execute('DELETE FROM archive WHERE hour < ?',(now-self.archive_days*86400,))
+            # Important reports receive priority, but cannot grow unbounded.
+            c.execute("DELETE FROM events WHERE kind NOT IN ('oom','kernel_warning','host_reboot','monitor_interrupted','cloudflare_failure','cloudflare_recovery','tunnel_warning','connectivity_failure','connectivity_recovery') AND ts < ?",(now-90*86400,))
+            c.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY (kind IN (\'oom\',\'kernel_warning\',\'host_reboot\',\'monitor_interrupted\',\'cloudflare_failure\',\'cloudflare_recovery\',\'tunnel_warning\',\'connectivity_failure\',\'connectivity_recovery\')) DESC,ts DESC,id DESC LIMIT 1000)')
+        # Reclaim logical space before reaching the SQLite cap; retain event reports.
+        for table,key in (('archive','hour'),('samples','id'),('hourly','hour')):
+            for _ in range(12):
+                if self.storage()['used_bytes']<self.max_mib*MIB*0.85: break
+                with self.connect() as c:
+                    c.execute(f'DELETE FROM {table} WHERE {key} IN (SELECT {key} FROM {table} ORDER BY {key} LIMIT ?)',(500 if table=='samples' else 24,))
+        with self.connect() as c: c.execute('PRAGMA wal_checkpoint(PASSIVE)')
 
 class Monitor:
     def __init__(self,data,options):
-        self.data=Path(data); self.options=options; self.store=Store(self.data/'monitor.sqlite3'); self.sampler=Sampler(data)
+        self.data=Path(data); self.options=options; self.store=Store(self.data/'monitor.sqlite3',int(options.get('max_storage_mib',1024)),int(options.get('min_free_mib',2048)),int(options.get('archive_days',90))); self.sampler=Sampler(data)
         self.stop=threading.Event(); self.errors={}; self.last_prune=0; self.journal_ok=None
         self.interval=max(5,min(60,int(options.get('interval_seconds',10))))
         self.days=max(1,min(14,int(options.get('retention_days',7))))
+        self.network=diag.Network(options); self.network_status={}; self.last_network={}
     def startup(self):
         previous=self.store.latest(); boot=read('/proc/sys/kernel/random/boot_id')
         now=int(time.time()); clean=self.store.get('clean_stop',False)
@@ -229,7 +296,11 @@ class Monitor:
         elif active and value is not None and value<limit*0.85:
             self.store.set(key,False)
     def sample_once(self):
-        s=self.sampler.collect(); self.store.sample(s)
+        s=self.sampler.collect(); s['connectivity']=dict(self.network_status)
+        if not self.store.writable():
+            self.errors['storage']='Vrije schijfruimte onder reserve; metingen tijdelijk niet opgeslagen'; return
+        self.errors.pop('storage',None)
+        self.store.sample(s)
         self.threshold(s,'ram_warning',s['ram_pct'],self.options.get('memory_warning_percent',90),f'RAM-gebruik {s["ram_pct"]}%')
         if s['host_pid_visible']:
             self.threshold(s,'ffmpeg_warning',s['ffmpeg_rss_mib'],self.options.get('ffmpeg_warning_mib',512),f'FFmpeg totaal RSS {s["ffmpeg_rss_mib"]} MiB')
@@ -243,7 +314,24 @@ class Monitor:
             except Exception as e:
                 self.errors['sample']=type(e).__name__; LOG.exception('Sampling failed')
             self.stop.wait(max(0.1,self.interval-(time.monotonic()-start)))
+    def network_loop(self):
+        while not self.stop.is_set():
+            try:
+                current=self.network.collect(); self.network_status=current
+                for name,result in current.items():
+                    if not isinstance(result,dict) or 'state' not in result: continue
+                    state=result['state']; prior=self.last_network.get(name)
+                    if state in ('failure','reachable') and state!=prior and (state=='failure' or prior=='failure') and self.store.writable():
+                        kind=('cloudflare_' if name=='public' else 'connectivity_')+('failure' if state=='failure' else 'recovery')
+                        ts=int(time.time()); detail=compact({'target':name,**result})[:1000]
+                        self.store.event(ts,kind,detail,f'{kind}:{name}:{ts}')
+                    self.last_network[name]=state
+                self.errors.pop('network',None)
+            except Exception as e:
+                self.errors['network']=type(e).__name__; LOG.warning('Connectivity sampling failed: %s',type(e).__name__)
+            self.stop.wait(30)
     def journal_once(self):
+        if not self.store.writable(): return
         now=int(time.time()); since=max(now-7*86400,self.store.get('journal_since',now-7*86400)-120)
         # Explicit mounted host journal paths avoid relying on container machine-id.
         dirs=[p for p in ('/var/log/journal','/run/log/journal') if Path(p).is_dir() and any(Path(p).glob('*/*.journal*'))]
@@ -267,6 +355,17 @@ class Monitor:
                 except (ValueError,KeyError,TypeError):
                     continue
         self.store.set('journal_since',now); self.journal_ok=True
+        # Cloudflared journal records when the host exposes them; never export raw text/credentials.
+        for directory in dirs:
+            cmd=['journalctl','--directory='+directory,'--no-pager','--output=json','--since=@'+str(max(since,now-300)),'--lines=100','--grep=cloudflared|tunnel|QUIC']
+            result=subprocess.run(cmd,capture_output=True,text=True,timeout=8,check=False)
+            for line in result.stdout.splitlines():
+                try:
+                    row=json.loads(line); msg=str(row.get('MESSAGE','')); label=diag.tunnel_category(msg,str(row.get('CONTAINER_NAME','')))
+                    if label:
+                        ts=int(row['__REALTIME_TIMESTAMP'])//1000000; fingerprint=hashlib.sha256(str(row.get('__CURSOR',str(ts)+label)).encode()).hexdigest()
+                        self.store.event(ts,'tunnel_warning',label,fingerprint)
+                except (ValueError,KeyError,TypeError): continue
     def journal_loop(self):
         while not self.stop.is_set():
             try:
@@ -276,7 +375,7 @@ class Monitor:
             self.stop.wait(30)
     def status(self):
         s=self.store.latest()
-        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':'0.1.0'}
+        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':'0.2.0','connectivity':self.network_status,'storage':self.store.storage()}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -300,6 +399,12 @@ class Handler(BaseHTTPRequestHandler):
                 typ={'html':'text/html; charset=utf-8','js':'text/javascript; charset=utf-8','css':'text/css; charset=utf-8'}[file.rsplit('.',1)[1]]
                 self.send_body((ROOT/file).read_bytes(),typ)
             elif path=='/api/status': self.js(monitor.status())
+            elif path=='/api/hourly':
+                now=int(time.time()); self.js(monitor.store.aggregates(now-366*86400,now))
+            elif re.fullmatch(r'/api/archive/\d{1,12}',path):
+                hour=int(path.rsplit('/',1)[1]); payload=monitor.store.archived(hour)
+                if payload is None: self.js({'error':'Archief niet gevonden'},404)
+                else: self.send_body(payload,'application/gzip',filename=f'metingen-{hour}.json.gz')
             elif path=='/api/events': self.js(monitor.store.events())
             elif path=='/api/history':
                 hours=max(1,min(168,int(parse_qs(u.query).get('hours',['24'])[0]))); now=int(time.time())
@@ -334,7 +439,7 @@ def main():
     data=Path('/data'); data.mkdir(exist_ok=True)
     options=json.loads(read(data/'options.json') or '{}')
     monitor=Monitor(data,options); monitor.startup()
-    workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True)]
+    workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True)]
     for t in workers: t.start()
     server=Server(('0.0.0.0',8099),Handler); server.monitor=monitor; server.timeout=0.5
     def stop(*_): monitor.stop.set()
