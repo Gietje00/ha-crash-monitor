@@ -1,0 +1,26 @@
+name: HA Crash Monitor
+version: '0.1.0'
+slug: ha_crash_monitor
+description: Lightweight host and FFmpeg diagnostics with persistent crash reports
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+init: false
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:shield-search
+panel_title: Crash Monitor
+host_pid: true
+journald: true
+options:
+  interval_seconds: 10
+  retention_days: 7
+  ffmpeg_warning_mib: 512
+  memory_warning_percent: 90
+schema:
+  interval_seconds: int(5,60)
+  retention_days: int(1,14)
+  ffmpeg_warning_mib: int(128,8192)
+  memory_warning_percent: int(70,99)
