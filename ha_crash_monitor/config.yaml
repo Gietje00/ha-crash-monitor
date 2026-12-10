@@ -15,7 +15,7 @@ panel_title: Crash Monitor
 host_pid: true
 journald: true
 hassio_api: true
-hassio_role: default
+hassio_role: manager
 homeassistant_api: true
 options:
   interval_seconds: 10
@@ -28,6 +28,7 @@ options:
   public_url: ''
   local_url: 'http://homeassistant:8123/'
   supervisor_probe: true
+  addon_diagnostics: true
 schema:
   interval_seconds: int(5,60)
   retention_days: int(1,14)
@@ -39,3 +40,4 @@ schema:
   public_url: str?
   local_url: str?
   supervisor_probe: bool
+  addon_diagnostics: bool

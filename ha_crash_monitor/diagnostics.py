@@ -130,6 +130,54 @@ class Network:
         result['core']=probe('http://supervisor/core/api/',token) if token and self.supervisor else {'state':'disabled'}
         return result
 
+def supervisor_get(path,limit=262144):
+    token=os.getenv('SUPERVISOR_TOKEN')
+    if not token: raise RuntimeError('No Supervisor token')
+    # Only callers below supply fixed internal GET paths; never follow redirects.
+    opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+    req=urllib.request.Request('http://supervisor'+path,headers={'Authorization':'Bearer '+token})
+    with opener.open(req,timeout=4) as response:
+        payload=response.read(limit+1)
+        if len(payload)>limit: raise ValueError('Response too large')
+        return payload
+
+def supervisor_json(path):
+    body=json.loads(supervisor_get(path))
+    if body.get('result')!='ok': raise RuntimeError('Supervisor response error')
+    return body['data']
+
+def stats_delta(data,previous):
+    cpu=data.get('cpu_percent')
+    if cpu is None and previous:
+        try:
+            a=data['cpu_usage']-previous['cpu_usage']; b=data['cpu_system_usage']-previous['cpu_system_usage']
+            if a>=0 and b>0: cpu=round(a/b*max(1,data.get('online_cpus') or 1)*100,2)
+        except (KeyError,TypeError): pass
+    return {'cpu_pct':cpu,'memory_mib':round(data['memory_usage']/1048576,2) if isinstance(data.get('memory_usage'),(int,float)) else None,'memory_pct':data.get('memory_percent')}
+
+class Resources:
+    def __init__(self):
+        self.previous={}; self.tunnels=[]
+    def collect(self,stop):
+        listing=supervisor_json('/addons').get('addons',[])
+        entries=[('core','Home Assistant Core','/core/stats?one_shot')]
+        self.tunnels=[]
+        for app in listing:
+            slug=app.get('slug',''); name=str(app.get('name',''))[:100]
+            if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}',slug): continue
+            if re.search(r'cloudflare|cloudflared',slug+' '+name,re.I): self.tunnels.append(slug)
+            if app.get('state')=='started': entries.append((slug,name,'/addons/'+slug+'/stats?one_shot'))
+        result=[]; start=time.monotonic()
+        for slug,name,path in entries[:40]:
+            if stop.is_set() or time.monotonic()-start>35: break
+            try:
+                raw=supervisor_json(path)
+                result.append({'slug':slug,'name':name,**stats_delta(raw,self.previous.get(slug))})
+                self.previous[slug]=raw
+            except Exception:
+                result.append({'slug':slug,'name':name,'unavailable':True})
+        return {'ts':int(time.time()),'items':result,'limited':len(result)<len(entries)}
+
 def main():
     parser=argparse.ArgumentParser(description='Externe HA-monitor; draai op een andere continu ingeschakelde computer.')
     parser.add_argument('--public',required=True); parser.add_argument('--local',default='')

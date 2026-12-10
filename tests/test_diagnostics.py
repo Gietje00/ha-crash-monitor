@@ -59,3 +59,16 @@ class DiagnosticsTests(unittest.TestCase):
             s=m.Store(Path(t)/'test.sqlite',reserve_mib=10**9)
             self.assertFalse(s.writable())
             self.assertGreater(s.storage()['physical_bytes'],0)
+
+    def test_stats_delta(self):
+        r=d.stats_delta({'cpu_usage':300,'cpu_system_usage':2000,'online_cpus':2,'memory_usage':1048576},{'cpu_usage':200,'cpu_system_usage':1000})
+        self.assertEqual(r['cpu_pct'],20)
+        self.assertEqual(r['memory_mib'],1)
+    def test_supervisor_resource_bounds(self):
+        import threading
+        data={'addons':[{'slug':'bad/slug','name':'bad','state':'started'},{'slug':'abc_cloudflared','name':'Cloudflared','state':'started'}]}
+        with patch.object(d,'supervisor_json',side_effect=[data,{'cpu_percent':12,'memory_usage':1048576},{'cpu_percent':5,'memory_usage':2097152}]) as api:
+            r=d.Resources(); result=r.collect(threading.Event())
+        self.assertEqual(r.tunnels,['abc_cloudflared'])
+        self.assertEqual(len(result['items']),2)
+        self.assertEqual(api.call_count,3)

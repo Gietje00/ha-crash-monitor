@@ -185,7 +185,10 @@ class Store:
         with self.connect() as c:
             c.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',(key,compact(value)))
     def storage(self):
-        physical=sum(Path(self.path+suffix).stat().st_size for suffix in ('','-wal','-shm') if Path(self.path+suffix).exists())
+        physical=0
+        for suffix in ('','-wal','-shm'):
+            try: physical+=Path(self.path+suffix).stat().st_size
+            except FileNotFoundError: pass
         with self.connect() as c:
             page=c.execute('PRAGMA page_size').fetchone()[0]; used=(c.execute('PRAGMA page_count').fetchone()[0]-c.execute('PRAGMA freelist_count').fetchone()[0])*page
             archived=c.execute('SELECT COUNT(*) FROM archive').fetchone()[0]; hourly=c.execute('SELECT COUNT(*) FROM hourly').fetchone()[0]
@@ -257,9 +260,10 @@ class Store:
                 old=c.execute('SELECT payload FROM archive WHERE hour=?',(hour,)).fetchone()
                 if old: samples=json.loads(gzip.decompress(old[0]))+samples
                 summary=diag.summarize(samples)
+                # Delete within the same transaction so freed pages can be reused; rollback restores raw data on error.
+                c.execute('DELETE FROM samples WHERE ts>=? AND ts<?',(hour,hour+3600))
                 c.execute('INSERT OR REPLACE INTO hourly VALUES (?,?,?)',(hour,len(samples),compact(summary)))
                 c.execute('INSERT OR REPLACE INTO archive VALUES (?,?,?)',(hour,len(samples),gzip.compress(compact(samples).encode(),compresslevel=3)))
-                c.execute('DELETE FROM samples WHERE ts>=? AND ts<?',(hour,hour+3600))
         with self.connect() as c:
             c.execute('DELETE FROM archive WHERE hour < ?',(now-self.archive_days*86400,))
             # Important reports receive priority, but cannot grow unbounded.
@@ -280,6 +284,7 @@ class Monitor:
         self.interval=max(5,min(60,int(options.get('interval_seconds',10))))
         self.days=max(1,min(14,int(options.get('retention_days',7))))
         self.network=diag.Network(options); self.network_status={}; self.last_network={}
+        self.resources=diag.Resources(); self.resource_status={}; self.tunnel_at=0; self.resource_at=0
     def startup(self):
         previous=self.store.latest(); boot=read('/proc/sys/kernel/random/boot_id')
         now=int(time.time()); clean=self.store.get('clean_stop',False)
@@ -296,11 +301,16 @@ class Monitor:
         elif active and value is not None and value<limit*0.85:
             self.store.set(key,False)
     def sample_once(self):
-        s=self.sampler.collect(); s['connectivity']=dict(self.network_status)
+        s=self.sampler.collect(); s['connectivity']=dict(self.network_status); s['resources']=self.resource_status
         if not self.store.writable():
             self.errors['storage']='Vrije schijfruimte onder reserve; metingen tijdelijk niet opgeslagen'; return
         self.errors.pop('storage',None)
-        self.store.sample(s)
+        try:
+            self.store.sample(s)
+        except sqlite3.OperationalError as e:
+            if getattr(e,'sqlite_errorcode',None)!=sqlite3.SQLITE_FULL: raise
+            self.store.prune(s['ts'],self.days)
+            self.store.sample(s)
         self.threshold(s,'ram_warning',s['ram_pct'],self.options.get('memory_warning_percent',90),f'RAM-gebruik {s["ram_pct"]}%')
         if s['host_pid_visible']:
             self.threshold(s,'ffmpeg_warning',s['ffmpeg_rss_mib'],self.options.get('ffmpeg_warning_mib',512),f'FFmpeg totaal RSS {s["ffmpeg_rss_mib"]} MiB')
@@ -320,16 +330,42 @@ class Monitor:
                 current=self.network.collect(); self.network_status=current
                 for name,result in current.items():
                     if not isinstance(result,dict) or 'state' not in result: continue
-                    state=result['state']; prior=self.last_network.get(name)
-                    if state in ('failure','reachable') and state!=prior and (state=='failure' or prior=='failure') and self.store.writable():
+                    state=result['state']; signature=(state,result.get('http_status'),result.get('cloudflare_code'),result.get('error'))
+                    prior=self.last_network.get(name)
+                    if state in ('failure','reachable') and signature!=prior and (state=='failure' or (prior and prior[0]=='failure')) and self.store.writable():
                         kind=('cloudflare_' if name=='public' else 'connectivity_')+('failure' if state=='failure' else 'recovery')
                         ts=int(time.time()); detail=compact({'target':name,**result})[:1000]
                         self.store.event(ts,kind,detail,f'{kind}:{name}:{ts}')
-                    self.last_network[name]=state
+                    self.last_network[name]=signature
                 self.errors.pop('network',None)
             except Exception as e:
                 self.errors['network']=type(e).__name__; LOG.warning('Connectivity sampling failed: %s',type(e).__name__)
             self.stop.wait(30)
+    def resource_loop(self):
+        while not self.stop.is_set():
+            if self.options.get('addon_diagnostics',True):
+                start=time.monotonic()
+                if start-self.resource_at>=120 or not self.resource_at:
+                    try:
+                        self.resource_status=self.resources.collect(self.stop); self.errors.pop('resources',None)
+                    except Exception as e:
+                        self.errors['resources']=type(e).__name__
+                    self.resource_at=start
+                if start-self.tunnel_at>=60 or not self.tunnel_at:
+                    try:
+                        for slug in self.resources.tunnels[:4]:
+                            if self.stop.is_set(): break
+                            raw=diag.supervisor_get('/addons/'+slug+'/logs?lines=80&no_colors&verbose',65536)
+                            for line in raw.decode('utf-8','replace').splitlines():
+                                label=diag.tunnel_category(line,'cloudflared')
+                                if label and self.store.writable():
+                                    fp=hashlib.sha256((slug+line).encode()).hexdigest()
+                                    self.store.event(int(time.time()),'tunnel_warning',label+' (laatste logcontrole)',fp)
+                        self.errors.pop('tunnel',None)
+                    except Exception as e:
+                        self.errors['tunnel']=type(e).__name__
+                    self.tunnel_at=start
+            self.stop.wait(10)
     def journal_once(self):
         if not self.store.writable(): return
         now=int(time.time()); since=max(now-7*86400,self.store.get('journal_since',now-7*86400)-120)
@@ -375,7 +411,7 @@ class Monitor:
             self.stop.wait(30)
     def status(self):
         s=self.store.latest()
-        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':'0.2.0','connectivity':self.network_status,'storage':self.store.storage()}
+        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':'0.2.0','connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -439,7 +475,7 @@ def main():
     data=Path('/data'); data.mkdir(exist_ok=True)
     options=json.loads(read(data/'options.json') or '{}')
     monitor=Monitor(data,options); monitor.startup()
-    workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True)]
+    workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True),threading.Thread(target=monitor.resource_loop,daemon=True)]
     for t in workers: t.start()
     server=Server(('0.0.0.0',8099),Handler); server.monitor=monitor; server.timeout=0.5
     def stop(*_): monitor.stop.set()
