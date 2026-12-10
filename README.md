@@ -2,6 +2,12 @@
 
 Lichtgewicht diagnose-app voor Home Assistant OS (amd64/arm64). De app verzamelt Linux-hostmetingen onafhankelijk van Home Assistant Core. Het dashboard wordt via de beveiligde Home Assistant Ingress aangeboden; als Core niet bereikbaar is, kan het dashboard ook onbereikbaar zijn terwijl de metingen doorgaan. Bij uitval van de gehele host stopt ook de monitor.
 
+## Direct installeren
+
+[![Voeg HA Crash Monitor toe aan Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FGietje00%2Fha-crash-monitor)
+
+Klik op de blauwe tegel, bevestig het toevoegen van de repository en kies daarna **Installeren** bij HA Crash Monitor in de app-/add-onwinkel.
+
 ## Installatie
 1. Voeg de publieke GitHub-repository toe in Instellingen → Apps (of Add-ons) → App-/add-onwinkel → ⋮ → Repositories.
 2. Installeer HA Crash Monitor. Er wordt lokaal een containerimage gebouwd; doe dit bij voorkeur als er voldoende geheugen beschikbaar is. Er is geen vooraf gebouwd image in versie 0.1.0.
