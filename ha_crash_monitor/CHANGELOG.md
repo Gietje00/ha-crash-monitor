@@ -1,3 +1,10 @@
+# 0.3.0
+
+- USB/UAS/SSD- en bestandssysteemfouten, apparaatinventaris, snelheid, optionele SMART, uitgebreid kerneljournaal.
+- Procespieken, leeftijd, parent, swap, geheugengroei, adaptieve metingen en OOM-teller.
+- Externe HTTPS-heartbeat en gefilterde gebeurtenismeldingen; optionele FFmpeg SIGTERM-bescherming (standaard uit).
+- Apart diagnostiekdashboard; bestaande SQLite-tabellen, slug en instellingen blijven behouden.
+
 # 0.2.0
 
 - Uitgebreide Linux-I/O, swap, PSI, proces- en containerdiagnostiek, benoemde Core/add-onstatistieken en begrensde Supervisor-tunnellogcontrole.

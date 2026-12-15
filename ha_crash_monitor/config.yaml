@@ -1,5 +1,5 @@
 name: HA Crash Monitor
-version: '0.2.0'
+version: '0.3.0'
 slug: ha_crash_monitor
 description: Lightweight host and FFmpeg diagnostics with persistent crash reports
 arch:
@@ -29,6 +29,11 @@ options:
   local_url: 'http://homeassistant:8123/'
   supervisor_probe: true
   addon_diagnostics: true
+  smart_device: ''
+  heartbeat_url: ''
+  external_event_url: ''
+  protect_ffmpeg: false
+  protect_ffmpeg_mib: 1024
 schema:
   interval_seconds: int(5,60)
   retention_days: int(1,14)
@@ -41,3 +46,8 @@ schema:
   local_url: str?
   supervisor_probe: bool
   addon_diagnostics: bool
+  smart_device: str?
+  heartbeat_url: password?
+  external_event_url: password?
+  protect_ffmpeg: bool
+  protect_ffmpeg_mib: int(768,8192)

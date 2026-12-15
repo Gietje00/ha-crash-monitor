@@ -19,6 +19,7 @@ from urllib.parse import urlsplit, parse_qs
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 import diagnostics as diag
+import advanced as adv
 
 LOG = logging.getLogger('crash-monitor')
 ROOT = Path(__file__).parent
@@ -26,7 +27,7 @@ MIB = 1024 * 1024
 PAGE = os.sysconf('SC_PAGE_SIZE')
 CLOCK = os.sysconf('SC_CLK_TCK')
 INGRESS = '172.30.32.2'
-PATTERN = r'(?i)out of memory|oom-kill|killed process|kernel panic|soft lockup|hard lockup|blocked for more than|I/O error|EXT4-fs error|BTRFS error|nvme.*(timeout|reset)|critical temperature|thermal.*(critical|shutdown)'
+PATTERN = adv.PATTERN
 
 def read(path):
     try:
@@ -86,6 +87,7 @@ class Sampler:
         self.previous = {}; self.last_cpu = None; self.last_mono = None
         self.hardware = diag.Hardware(self.proc,self.sys)
         self.process_cache = None; self.process_at = 0
+        self.growth = adv.Growth()
     def collect(self):
         now, mono = time.time(), time.monotonic()
         s = meminfo(self.proc)
@@ -115,7 +117,7 @@ class Sampler:
             except ValueError:
                 pass
         s['temperature_c'] = round(max(temperatures),1) if temperatures else None
-        if self.process_cache is not None and mono-self.process_at<30:
+        if self.process_cache is not None and mono-self.process_at<(4 if (s.get('ram_pct') or 0)>=80 or (s.get('memory_psi_avg10') or 0)>=3 else 10):
             s.update(self.process_cache); s['process_age_s']=round(mono-self.process_at,1)
             return s
         processes, ffmpeg, current = [], [], {}
@@ -136,10 +138,14 @@ class Sampler:
         self.previous, self.last_mono = current, mono
         def render(p):
             rss,pid,name,cpu,path,start = p
-            return {'pid':pid,'start_ticks':start,'name':name[:64],'label':role(path,name),'rss_mib':round(rss/MIB,1),'cpu_pct':cpu,'container_id':group(path)}
+            return {'pid':pid,'start_ticks':start,'name':name[:64],'label':role(path,name),'rss_mib':round(rss/MIB,1),'cpu_pct':cpu,'container_id':group(path),**adv.enrich(path,start,s.get('uptime_s'),CLOCK)}
         processes.sort(reverse=True, key=lambda x:x[0])
         ff = [p for p in processes if p[2].lower().startswith('ffmpeg')]
         s.update(process_count=count, unread_processes=unread, top=[render(p) for p in processes[:12]], ffmpeg=[render(p) for p in ff[:16]], ffmpeg_count=len(ff), ffmpeg_rss_mib=round(sum(p[0] for p in ff)/MIB,1))
+        unique={(p['pid'],p['start_ticks']):p for p in s['top']+s['ffmpeg']}
+        self.growth.collect(list(unique.values()),mono)
+        for key in ('top','ffmpeg'):
+            s[key]=[unique[(p['pid'],p['start_ticks'])] for p in s[key]]
         if not s['host_pid_visible']:
             s['ffmpeg_rss_mib'] = None
             s['ffmpeg_count'] = None
@@ -158,6 +164,7 @@ class Sampler:
 class Store:
     def __init__(self, path, max_mib=1024, reserve_mib=2048, archive_days=90):
         self.path = str(path)
+        self.on_event = None
         self.max_mib=max_mib; self.reserve_mib=reserve_mib; self.archive_days=archive_days
         with self.connect() as c:
             c.execute('PRAGMA journal_mode=WAL')
@@ -233,6 +240,7 @@ class Store:
         with self.connect() as c:
             if c.execute('SELECT 1 FROM events WHERE fingerprint=?',(fingerprint,)).fetchone():
                 return False
+        if self.on_event: self.on_event(ts,kind,fingerprint)
         history=self.history(anchor-1800,anchor,400)
         report={'event':{'ts':ts,'kind':kind,'detail':detail},'window_end':anchor,'window_seconds':1800,'sample_count':len(history),'samples':history}
         with self.connect() as c:
@@ -285,6 +293,11 @@ class Monitor:
         self.days=max(1,min(14,int(options.get('retention_days',7))))
         self.network=diag.Network(options); self.network_status={}; self.last_network={}
         self.resources=diag.Resources(); self.resource_status={}; self.tunnel_at=0; self.resource_at=0
+        self.external=adv.External(options); self.store.on_event=self.external.enqueue
+        self.storage_probe=adv.Storage(smart_device=options.get('smart_device',''))
+        self.storage_status={}; self.live_sample={}; self.guard=adv.Guard(options)
+        self.last_oom=None; self.last_leak=0; self.last_smart_state=None
+        self.effective_interval=self.interval
     def startup(self):
         previous=self.store.latest(); boot=read('/proc/sys/kernel/random/boot_id')
         now=int(time.time()); clean=self.store.get('clean_stop',False)
@@ -293,6 +306,7 @@ class Monitor:
         elif previous and not clean:
             self.store.event(now,'monitor_interrupted','Monitor niet netjes afgesloten; oorzaak onbekend.',f'interrupt:{previous["ts"]}',previous['ts'])
         self.store.set('clean_stop',False)
+        self.store.set('journal_since',now-7*86400)
     def threshold(self,s,key,value,limit,detail):
         active=self.store.get(key,False)
         if value is not None and value>=limit and not active:
@@ -302,6 +316,17 @@ class Monitor:
             self.store.set(key,False)
     def sample_once(self):
         s=self.sampler.collect(); s['connectivity']=dict(self.network_status); s['resources']=self.resource_status
+        s['storage_health']=self.storage_status
+        self.live_sample=s
+        self.effective_interval=min(self.interval,5) if (s.get('ram_pct') or 0)>=80 or (s.get('memory_psi_avg10') or 0)>=3 else self.interval
+        if (s.get('ram_pct') or 0)>=92:
+            self.external.enqueue(s['ts'],'critical_memory','critical:'+str(s['ts']//300))
+        oom=s.get('oom_kill')
+        if oom is not None and self.last_oom is not None and oom>self.last_oom:
+            fp=f'oom-counter:{s.get("boot_id")}:{oom}'
+            self.external.enqueue(s['ts'],'oom_counter',fp)
+            if self.store.writable(): self.store.event(s['ts'],'oom_counter',f'Kernel OOM-teller {self.last_oom} -> {oom}',fp)
+        self.last_oom=oom
         if not self.store.writable():
             self.errors['storage']='Vrije schijfruimte onder reserve; metingen tijdelijk niet opgeslagen'; return
         self.errors.pop('storage',None)
@@ -314,6 +339,17 @@ class Monitor:
         self.threshold(s,'ram_warning',s['ram_pct'],self.options.get('memory_warning_percent',90),f'RAM-gebruik {s["ram_pct"]}%')
         if s['host_pid_visible']:
             self.threshold(s,'ffmpeg_warning',s['ffmpeg_rss_mib'],self.options.get('ffmpeg_warning_mib',512),f'FFmpeg totaal RSS {s["ffmpeg_rss_mib"]} MiB')
+        if s.get('host_pid_visible') and s.get('process_age_s',999)<2:
+            suspects=[p for p in s.get('top',[])+s.get('ffmpeg',[]) if p.get('growth_window_s',0)>=60 and p.get('growth_window_mib',0)>=128]
+            if suspects and s['ts']-self.last_leak>=300:
+                p=max(suspects,key=lambda p:p['growth_window_mib'])
+                self.store.event(s['ts'],'memory_growth',f'{p["label"]} PID {p["pid"]}: +{p["growth_window_mib"]} MiB in {p["growth_window_s"]}s (indicatie, geen bewezen lek)',f'growth:{s["ts"]}')
+                self.last_leak=s['ts']
+        candidate=self.guard.candidate(s,time.monotonic())
+        if candidate:
+            self.store.event(s['ts'],'guard_attempt',f'Optionele FFmpeg-bescherming: PID {candidate["pid"]}',f'guard:{s["ts"]}')
+            self.guard.terminate(candidate,time.monotonic(),stat_fields)
+            self.store.event(s['ts'],'guard_result',self.guard.status,f'guard-result:{s["ts"]}')
         if s['ts']-self.last_prune>=3600:
             self.store.prune(s['ts'],self.days); self.last_prune=s['ts']
     def sample_loop(self):
@@ -323,7 +359,7 @@ class Monitor:
                 self.sample_once(); self.errors.pop('sample',None)
             except Exception as e:
                 self.errors['sample']=type(e).__name__; LOG.exception('Sampling failed')
-            self.stop.wait(max(0.1,self.interval-(time.monotonic()-start)))
+            self.stop.wait(max(0.1,self.effective_interval-(time.monotonic()-start)))
     def network_loop(self):
         while not self.stop.is_set():
             try:
@@ -366,15 +402,43 @@ class Monitor:
                         self.errors['tunnel']=type(e).__name__
                     self.tunnel_at=start
             self.stop.wait(10)
+    def storage_loop(self):
+        previous=None
+        while not self.stop.is_set():
+            try:
+                current=self.storage_probe.inventory()
+                current['smart']=self.storage_probe.smart_once(time.monotonic())
+                self.storage_status=current
+                ts=int(time.time())
+                for kind,detail in adv.storage_changes(previous,current):
+                    fp=f'{kind}:{ts}:{detail}'
+                    self.external.enqueue(ts,kind,fp)
+                    if self.store.writable(): self.store.event(ts,kind,detail,fp)
+                smart=current['smart']['state']
+                if smart=='failing' and smart!=self.last_smart_state:
+                    fp=f'smart:{ts}'; self.external.enqueue(ts,'smart_failure',fp)
+                    if self.store.writable(): self.store.event(ts,'smart_failure','SMART meldt een fout',fp)
+                self.last_smart_state=smart
+                if current['state']=='ok': previous=current
+                self.errors.pop('storage_probe',None)
+            except Exception as e:
+                self.errors['storage_probe']=type(e).__name__
+            self.stop.wait(10)
+    def external_loop(self):
+        while not self.stop.is_set():
+            try:
+                self.external.tick(self.live_sample,self.network_status,time.monotonic())
+                self.errors.pop('external',None)
+            except Exception as e: self.errors['external']=type(e).__name__
+            self.stop.wait(5)
     def journal_once(self):
-        if not self.store.writable(): return
         now=int(time.time()); since=max(now-7*86400,self.store.get('journal_since',now-7*86400)-120)
         # Explicit mounted host journal paths avoid relying on container machine-id.
         dirs=[p for p in ('/var/log/journal','/run/log/journal') if Path(p).is_dir() and any(Path(p).glob('*/*.journal*'))]
         if not dirs:
             raise RuntimeError('Geen leesbaar hostjournal gevonden')
         for directory in dirs:
-            cmd=['journalctl','--directory='+directory,'--no-pager','--output=json','--since=@'+str(since),'--until=@'+str(now),'--lines=500','--grep='+PATTERN,'_TRANSPORT=kernel']
+            cmd=['journalctl','--directory='+directory,'--no-pager','--output=json','--since=@'+str(since),'--until=@'+str(now),'--lines=2000','--grep='+PATTERN,'_TRANSPORT=kernel']
             result=subprocess.run(cmd,capture_output=True,text=True,timeout=12,check=False)
             if result.returncode not in (0,1) or (result.returncode==1 and result.stderr.strip()):
                 raise RuntimeError('Hostjournal niet leesbaar')
@@ -383,14 +447,16 @@ class Monitor:
                     row=json.loads(line); msg=row.get('MESSAGE',''); ts=int(row['__REALTIME_TIMESTAMP'])//1000000
                     if not isinstance(msg,str) or not re.search(PATTERN,msg):
                         continue
-                    kind='oom' if re.search(r'out of memory|oom-kill|killed process',msg,re.I) else 'kernel_warning'
+                    kind=adv.classify(msg) or 'kernel_warning'
                     # No unrestricted logs or command-line exports.
                     msg=re.sub(r'(?i)(https?://|rtsps?://)\S+','[URL verwijderd]',msg)[:1000]
                     fingerprint=hashlib.sha256(str(row.get('__CURSOR',str(ts)+msg)).encode()).hexdigest()
-                    self.store.event(ts,kind,msg,fingerprint)
+                    self.external.enqueue(ts,kind,fingerprint)
+                    if self.store.writable(): self.store.event(ts,kind,msg,fingerprint)
                 except (ValueError,KeyError,TypeError):
                     continue
-        self.store.set('journal_since',now); self.journal_ok=True
+        if self.store.writable(): self.store.set('journal_since',now)
+        self.journal_ok=True
         # Cloudflared journal records when the host exposes them; never export raw text/credentials.
         for directory in dirs:
             cmd=['journalctl','--directory='+directory,'--no-pager','--output=json','--since=@'+str(max(since,now-300)),'--lines=100','--grep=cloudflared|tunnel|QUIC']
@@ -411,7 +477,7 @@ class Monitor:
             self.stop.wait(30)
     def status(self):
         s=self.store.latest()
-        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':'0.2.0','connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
+        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':'0.3.0','effective_interval':self.effective_interval,'storage_health':self.storage_status,'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -475,7 +541,7 @@ def main():
     data=Path('/data'); data.mkdir(exist_ok=True)
     options=json.loads(read(data/'options.json') or '{}')
     monitor=Monitor(data,options); monitor.startup()
-    workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True),threading.Thread(target=monitor.resource_loop,daemon=True)]
+    workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True),threading.Thread(target=monitor.resource_loop,daemon=True),threading.Thread(target=monitor.storage_loop,daemon=True),threading.Thread(target=monitor.external_loop,daemon=True)]
     for t in workers: t.start()
     server=Server(('0.0.0.0',8099),Handler); server.monitor=monitor; server.timeout=0.5
     def stop(*_): monitor.stop.set()
