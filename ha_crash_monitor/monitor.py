@@ -250,6 +250,12 @@ class Store:
         with self.connect() as c:
             rows=c.execute('SELECT id,ts,kind,detail FROM events ORDER BY ts DESC,id DESC LIMIT 150').fetchall()
         return [dict(zip(('id','ts','kind','detail'),r)) for r in rows]
+    def storage_events(self):
+        with self.connect() as c:
+            where="kind LIKE 'usb_%' OR kind LIKE 'disk_%' OR kind LIKE 'uas_%' OR kind LIKE 'smart_%' OR kind LIKE 'filesystem_%'"
+            counts=dict(c.execute('SELECT kind,COUNT(*) FROM events WHERE '+where+' GROUP BY kind').fetchall())
+            rows=c.execute('SELECT id,ts,kind,detail FROM events WHERE '+where+' ORDER BY ts DESC,id DESC LIMIT 100').fetchall()
+        return {'counts':counts,'events':[dict(zip(('id','ts','kind','detail'),r)) for r in rows]}
     def report(self,id):
         with self.connect() as c:
             row=c.execute('SELECT report FROM events WHERE id=?',(id,)).fetchone()
@@ -275,8 +281,8 @@ class Store:
         with self.connect() as c:
             c.execute('DELETE FROM archive WHERE hour < ?',(now-self.archive_days*86400,))
             # Important reports receive priority, but cannot grow unbounded.
-            c.execute("DELETE FROM events WHERE kind NOT IN ('oom','kernel_warning','host_reboot','monitor_interrupted','cloudflare_failure','cloudflare_recovery','tunnel_warning','connectivity_failure','connectivity_recovery') AND ts < ?",(now-90*86400,))
-            c.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY (kind IN (\'oom\',\'kernel_warning\',\'host_reboot\',\'monitor_interrupted\',\'cloudflare_failure\',\'cloudflare_recovery\',\'tunnel_warning\',\'connectivity_failure\',\'connectivity_recovery\')) DESC,ts DESC,id DESC LIMIT 1000)')
+            c.execute("DELETE FROM events WHERE kind NOT IN ('oom','kernel_warning','host_reboot','monitor_interrupted','cloudflare_failure','cloudflare_recovery','tunnel_warning','connectivity_failure','connectivity_recovery','usb_disconnect','usb_reset','usb_timeout','uas_error','filesystem_error','disk_error','disk_missing','disk_returned','usb_speed_drop','disk_readonly','smart_failure','disk_latency','oom_counter','guard_attempt','guard_result') AND ts < ?",(now-90*86400,))
+            c.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY (kind IN (\'oom\',\'kernel_warning\',\'host_reboot\',\'monitor_interrupted\',\'cloudflare_failure\',\'cloudflare_recovery\',\'tunnel_warning\',\'connectivity_failure\',\'connectivity_recovery\',\'usb_disconnect\',\'usb_reset\',\'usb_timeout\',\'uas_error\',\'filesystem_error\',\'disk_error\',\'disk_missing\',\'disk_returned\',\'usb_speed_drop\',\'disk_readonly\',\'smart_failure\',\'disk_latency\',\'oom_counter\',\'guard_attempt\',\'guard_result\')) DESC,ts DESC,id DESC LIMIT 1000)')
         # Reclaim logical space before reaching the SQLite cap; retain event reports.
         for table,key in (('archive','hour'),('samples','id'),('hourly','hour')):
             for _ in range(12):
@@ -298,6 +304,7 @@ class Monitor:
         self.storage_status={}; self.live_sample={}; self.guard=adv.Guard(options)
         self.last_oom=None; self.last_leak=0; self.last_smart_state=None
         self.effective_interval=self.interval
+        self.latency_since=None
     def startup(self):
         previous=self.store.latest(); boot=read('/proc/sys/kernel/random/boot_id')
         now=int(time.time()); clean=self.store.get('clean_stop',False)
@@ -345,6 +352,17 @@ class Monitor:
                 p=max(suspects,key=lambda p:p['growth_window_mib'])
                 self.store.event(s['ts'],'memory_growth',f'{p["label"]} PID {p["pid"]}: +{p["growth_window_mib"]} MiB in {p["growth_window_s"]}s (indicatie, geen bewezen lek)',f'growth:{s["ts"]}')
                 self.last_leak=s['ts']
+        self.threshold(s,'memory_pressure',s.get('memory_psi_avg10'),10,'Hoge geheugendruk (PSI avg10 >=10%)')
+        self.threshold(s,'swap_warning',s.get('swap_pct'),90,'Swap voor minstens 90% bezet')
+        latencies=[s.get(k) for k in ('disk_read_await_ms','disk_write_await_ms') if s.get(k) is not None]
+        latency=max(latencies,default=0)
+        if latency>=100 and ((s.get('io_psi_avg10') or 0)>=5 or (s.get('iowait_pct') or 0)>=5):
+            if self.latency_since is None: self.latency_since=time.monotonic()
+            if time.monotonic()-self.latency_since>=30:
+                self.threshold(s,'disk_latency',latency,100,f'Aanhoudende schijflatentie: {latency} ms met I/O-druk')
+        else:
+            self.latency_since=None
+            self.threshold(s,'disk_latency',0,100,'')
         candidate=self.guard.candidate(s,time.monotonic())
         if candidate:
             self.store.event(s['ts'],'guard_attempt',f'Optionele FFmpeg-bescherming: PID {candidate["pid"]}',f'guard:{s["ts"]}')
@@ -451,8 +469,8 @@ class Monitor:
                     # No unrestricted logs or command-line exports.
                     msg=re.sub(r'(?i)(https?://|rtsps?://)\S+','[URL verwijderd]',msg)[:1000]
                     fingerprint=hashlib.sha256(str(row.get('__CURSOR',str(ts)+msg)).encode()).hexdigest()
-                    self.external.enqueue(ts,kind,fingerprint)
                     if self.store.writable(): self.store.event(ts,kind,msg,fingerprint)
+                    elif ts>=now-300: self.external.enqueue(ts,kind,fingerprint)
                 except (ValueError,KeyError,TypeError):
                     continue
         if self.store.writable(): self.store.set('journal_since',now)
@@ -508,6 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                 if payload is None: self.js({'error':'Archief niet gevonden'},404)
                 else: self.send_body(payload,'application/gzip',filename=f'metingen-{hour}.json.gz')
             elif path=='/api/events': self.js(monitor.store.events())
+            elif path=='/api/storage-events': self.js(monitor.store.storage_events())
             elif path=='/api/history':
                 hours=max(1,min(168,int(parse_qs(u.query).get('hours',['24'])[0]))); now=int(time.time())
                 self.js(monitor.store.graph(now-hours*3600,now))

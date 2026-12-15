@@ -67,3 +67,13 @@ class AdvancedTests(unittest.TestCase):
             new=m.Monitor(p,{})
             self.assertEqual(new.store.latest()['ram_pct'],50)
             self.assertEqual(new.guard.status,'disabled')
+
+    def test_storage_event_counts(self):
+        with tempfile.TemporaryDirectory() as t:
+            store=m.Store(Path(t)/'monitor.sqlite3')
+            store.event(100,'usb_reset','reset','a')
+            store.event(101,'oom','oom','b')
+            store.event(102,'usb_reset','reset','c')
+            result=store.storage_events()
+            self.assertEqual(result['counts'],{'usb_reset':2})
+            self.assertEqual(len(result['events']),2)
