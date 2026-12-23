@@ -428,7 +428,7 @@ class Probe:
 
 def compact_health(status):
     """Avoid copying the entire probe log into every five- or ten-second sample."""
-    keys = ("device", "state", "reason", "ts", "measured_ts", "temperature_c", "percentage_used",
+    keys = ("device", "drive_id", "state", "reason", "ts", "measured_ts", "temperature_c", "percentage_used",
             "attributes", "bad_sectors", "media_errors", "exit_status")
     def compact(row):
         return {key: row[key] for key in keys if key in row}

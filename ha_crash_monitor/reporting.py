@@ -1,4 +1,5 @@
 """Local-only, single-flight diagnostic ZIP. No external traffic or temporary log files."""
+import csv
 import io
 import json
 from datetime import datetime
@@ -10,20 +11,24 @@ import zlib
 import analysis
 import logbook
 import smart
+import trends
 
 MIB = 1024 * 1024
 REPORT_LIMIT = 12 * MIB
 REPORT_BUDGET = 80 * MIB
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 
 
 def encode(value):
     return json.dumps(logbook.safe(value), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
-def smart_text(row):
+def smart_text(row, historical=False):
     reason = row.get("reason", row.get("state"))
-    fields = [row.get("device", "SMART"), smart.MESSAGES.get(reason, "Geen SMART-uitslag beschikbaar.")]
+    message = smart.MESSAGES.get(reason, "Geen SMART-uitslag beschikbaar.")
+    if historical and reason == "disabled":
+        message = "SMART was uitgeschakeld."
+    fields = [row.get("device", "SMART"), message]
     if row.get("measured_ts"):
         fields.append("gemeten " + analysis.local(row["measured_ts"]))
     elif row.get("ts"):
@@ -33,10 +38,13 @@ def smart_text(row):
                              ("bad_sectors", "slechte sectoren", ""), ("media_errors", "mediafouten", "")):
         if row.get(key) is not None:
             fields.append(f"{label} {row[key]}{unit}")
+    if row.get("device", "").startswith("sd"):
+        for key in ("188", "199"):
+            fields.append(f"{trends.COUNTERS[key]} {(row.get('attributes') or {}).get(key, 'onbekend')}")
     return logbook.clean_line(" · ".join(fields))
 
 
-def summary(result, snapshots, issues, health):
+def summary(result, snapshots, issues, health, series):
     lines = [
         f"HA Crash Monitor {VERSION}  |  {analysis.local(result['ts'])}",
         "Tijden in Europe/Amsterdam. Meetbestanden gebruiken Unix-tijd in seconden.",
@@ -53,6 +61,29 @@ def summary(result, snapshots, issues, health):
         lines.append(smart_text(row))
     if health.get("smart_omitted"):
         lines.append(f"{health['smart_omitted']} schijven vallen buiten het maximum van {smart.MAX_DRIVES}.")
+    lines.extend(["", "VERLOOP PER SCHIJF",
+                  "Zie smart-trends.json en smart-metingen.csv. Een leeg meetveld betekent onbekend.",
+                  "Een stijging valt tussen twee metingen. Het tijdstip en de oorzaak zijn onbekend."])
+    if not series["drives"]:
+        lines.append("Nog geen bruikbare SMART-metingen in deze periode.")
+    for drive in series["drives"]:
+        last = drive["points"][-1]
+        scope = "schijf" if drive["scope"] == "disk" else "alleen deze aansluiting en opstartsessie"
+        lines.append(f"{drive['device']} · {scope} · {len(drive['points'])} meting(en) · "
+                     f"laatste op {analysis.local(last['measured_ts'])}")
+        for key, base in drive["baseline"].items():
+            value = last["values"].get(key)
+            delta = drive["delta"].get(key)
+            if value is None:
+                status = "laatste waarde onbekend"
+            elif delta and delta["reset"]:
+                status = f"lagere waarde {value}, nieuwe beginstand"
+            elif delta:
+                status = f"nu {value} (+{value - base['value']} sinds beginstand)"
+            else:
+                status = "eerste waarde"
+            lines.append(f"  {trends.COUNTERS[key]} · beginstand {base['value']} "
+                         f"op {analysis.local(base['measured_ts'])} · {status}")
     for item in result["incidents"]:
         position = next((s["offset"] for s in snapshots["sessions"]
                          if s["boot"] and s["boot"] == logbook.boot_id(item["boot_before"])), None)
@@ -64,7 +95,12 @@ def summary(result, snapshots, issues, health):
         if position is not None:
             lines.append(f"Logmap vooraf   logs/sessie-{-position}/ (indien beschikbaar)")
         for row in item["smart_before"]:
-            lines.append("SMART vóór onderbreking · " + smart_text(row))
+            lines.append("SMART vóór onderbreking · " + smart_text(row, historical=True))
+        lines.extend("SMART-vergelijking · " + note for note in item["smart_notes"])
+        for pair in item["smart_comparisons"]:
+            if pair["before"] and pair["after"]:
+                lines.append(f"  {pair['after']['device']} · {analysis.local(pair['before']['measured_ts'])}"
+                             f" → {analysis.local(pair['after']['measured_ts'])}")
         for field, name, unit in (("ram_pct", "RAM", "%"), ("cpu_pct", "CPU", "%"),
                                   ("temperature_c", "Temperatuur", " °C"), ("memory_psi_avg10", "Geheugendruk", "%"),
                                   ("iowait_pct", "I/O-wachttijd", "%"), ("disk_busy_pct", "Schijfbelasting", "%"),
@@ -93,6 +129,19 @@ def summary(result, snapshots, issues, health):
                   "processen-netwerk.jsonl bevat een momentopname per 5 minuten en de laatste meting voor elk onderzocht meetgat van de dag.",
                   *issues])
     return "\n".join(lines) + "\n"
+
+
+def add_trends(archive, series):
+    archive.writestr("smart-trends.json", encode(series))
+    # Only numeric measurements, fixed labels, validated block names and local aliases.
+    with archive.open("smart-metingen.csv", "w") as stream:
+        with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
+            writer = csv.writer(text, delimiter=";")
+            writer.writerow(["Schijfcode", "Apparaat", "Meettijd", "Controletijd", *trends.METRICS.values()])
+            for drive in series["drives"]:
+                for point in drive["points"]:
+                    writer.writerow([drive["drive_id"], point["device"], analysis.local(point["measured_ts"]),
+                                     analysis.local(point["ts"]), *(point["values"].get(k) for k in trends.METRICS)])
 
 
 def add_timeline(archive, store, since, now, incidents):
@@ -219,6 +268,8 @@ class Reports:
                 "note": "ts is het tijdstip van de controle. measured_ts is de meettijd van de bron. "
                         "Ontbrekende gegevens en een niet-bereikbare schijf geven geen gezondheidsoordeel.",
             }))
+            series = trends.history(m.store, now, min(m.days, 7) * 24)
+            add_trends(archive, series)
             archive.writestr("metingen-24h.csv", m.store.csv_export(since, now))
             archive.writestr("grafiek-24h.json", encode(m.store.graph(since, now)))
             add_timeline(archive, m.store, since, now, result["incidents"])
@@ -230,11 +281,13 @@ class Reports:
                 issues.append("Nog geen opgeslagen metingen.")
             if not current["journal_ok"]:
                 issues.append("Kernelcontrole via het lokale journal nog niet bevestigd.")
-            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues, health))
+            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues, health, series))
             archive.writestr("manifest.json", encode({
                 "version": VERSION, "ts": now, "local": analysis.local(now),
                 "logs": snapshots, "lines_per_source": logbook.TAIL_LINES,
                 "smart_records": len(history), "smart_omitted": health["smart_omitted"],
+                "smart_trends_since": series["from"], "smart_drives": len(series["drives"]),
+                "smart_points": sum(len(d["points"]) for d in series["drives"]),
                 "bytes_per_source": logbook.TAIL_BYTES, "metrics_since": since,
                 "events": len(events), "report_scope": "Laatste zes herstarts/onderbrekingen en gebeurtenissen van 24 uur",
                 "omitted_reports": missing, "notes": issues, "files": archive.namelist(),

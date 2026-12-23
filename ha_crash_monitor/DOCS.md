@@ -1,4 +1,4 @@
-# HA Crash Monitor · 0.4.1
+# HA Crash Monitor · 0.4.2
 
 De monitor verzamelt op Home Assistant OS (amd64 en arm64) metingen en logboeken, ook als Core niet bereikbaar is. Je opent het dashboard via Home Assistant Ingress. Bij een blokkade van de hele host stopt ook de monitor.
 
@@ -24,6 +24,20 @@ De eerste controle start automatisch. Daarna volgt per schijf ongeveer elke 15 m
 - **SMART-fout** betekent dat de schijf zelf een fout aangeeft. Controleer je externe back-up. De monitor registreert de fout per schijf. Een waarschuwing kan ook wijzen op versleten flashgeheugen of slechte sectoren.
 - Slijtage is het geschatte percentage van de verbruikte levensduur. De waarde kan op NVMe boven 100% uitkomen. Ontbrekende waarden blijven onbekend. ATA-tellers worden alleen geïnterpreteerd als de bron het attribuut herkent.
 
+### SMART-verloop en waarschuwingen
+
+Onder **USB & opslag → SMART-verloop** kies je een meetwaarde en een periode van 6 uur, 24 uur of 7 dagen. Iedere schijf heeft een eigen grafiek. Je ziet de eerste waarde meteen. Vanaf twee beschikbare waarden verschijnt de grafiek. Een ontbrekende teller blijft **Onbekend**. Alleen gemeten nullen tellen als nul.
+
+De eerste geldige waarde per foutteller wordt de beginstand. Na een update uit 0.4.1 kan de monitor eerdere metingen uit de laatste 24 uur gebruiken als opstartsessie, aansluiting, inventaris en opgeslagen meettijd overeenkomen. Een herhaalde uitlezing met dezelfde meettijd telt één keer. Een lagere waarde begint een nieuwe reeks. Bij een ontbrekende waarde blijft de laatste geldige stand bewaard voor de volgende vergelijking.
+
+Als een foutteller stijgt, zie je **SMART-teller gestegen** met de oude en nieuwe waarde. Gelijktijdige stijgingen van een schijf komen in één rapport. Het dashboard toont recente waarschuwingen bovenaan en bewaart ze bij **USB- en opslaghistorie**. De optionele externe gebeurtenismelding gebruikt het type `smart_increase`. De heartbeat en externe meldingen blijven uit zolang de bijbehorende velden leeg zijn.
+
+De monitor herkent een schijf waar mogelijk aan een unieke WWN of, voor interne SATA-schijven, het serienummer. In de database en export komt hiervoor alleen een lokale schijfcode. Een USB-serienummer kan van de behuizing zijn. Bij twijfel blijft de vergelijking beperkt tot dezelfde aansluiting binnen dezelfde opstartsessie. Een andere schijf op hetzelfde Linux-pad krijgt een eigen reeks.
+
+Bij een meetgat vergelijkt de monitor per herkende schijf de laatste geldige meting tot 30 minuten vooraf met de eerste verse meting tot 30 minuten na hervatting. Ontbreekt een kant, dan staat dat in het rapport. Een verschil vertelt je dat de teller tussen beide metingen veranderde. Het bewijst geen oorzaak van de onderbreking.
+
+De app bewaart maximaal 6.144 meetpunten over maximaal 7 dagen, begrensd door `retention_days`. De beginstand en de laatst bekende tellerwaarden blijven apart bewaard voor maximaal 64 schijf- of aansluitcodes. Zo kan een oude beginstand zichtbaar blijven nadat het eerste meetpunt uit de grafiek is verdwenen.
+
 ## Na een storing
 
 1. Open **Crash Monitor**. Bovenaan zie je wanneer de laatste meting binnenkwam en hoeveel onderbrekingen er in de afgelopen 24 uur waren.
@@ -44,6 +58,7 @@ Het dashboard blijft de losse CSV, gebeurtenisrapporten en het uurarchief aanbie
 | `processen-netwerk.jsonl` | Eén momentopname per vijf minuten plus de laatste meting voor de onderzochte onderbrekingen van die dag. Onder meer processen, containers, FFmpeg, add-ons en lokale en externe verbindingen |
 | `systeem.json` en `usb-opslag.json` | Laatste status, zichtbaarheidsproblemen, USB-apparaten, schijven, beschikbare SMART-waarden en opslagmeldingen |
 | `smart.json` | Actuele status, geselecteerde modus, meettijd, uitleesmethode, meldingen per poging en de controles van de afgelopen 24 uur met maximaal 1.024 records |
+| `smart-trends.json` en `smart-metingen.csv` | Meetreeks per schijf, met beginstanden en veranderingen in JSON. In de CSV blijven ontbrekende meetwaarden leeg. Vergelijkingen rond meetgaten staan in `analyse.json` en `SAMENVATTING.txt`. |
 | `gebeurtenissen.json` en `rapporten/` | Gebeurtenissenoverzicht, de laatste zes herstart- of onderbrekingsrapporten en detailrapporten van de afgelopen 24 uur |
 
 ## Hoe je de analyse leest
@@ -62,13 +77,15 @@ Elke sessie heeft per bron ruimte voor de laatste 1.500 regels of 512 KiB, afhan
 
 Eén export tegelijk houdt het geheugengebruik beperkt. Detailrapporten hebben samen een leesbudget van 80 MiB uitgepakt en een tijdsbudget van 22 seconden, met maximaal 12 MiB per rapport. Herstarts krijgen voorrang. Het overzicht blijft beschikbaar als een detailrapport te groot, beschadigd of overgeslagen is. De ZIP staat uitsluitend tijdens de download in het geheugen.
 
-## Bijwerken naar 0.4.1
+## Bijwerken naar 0.4.2
 
-Werk de bestaande app bij via Home Assistant. Maak vooraf een back-up en bewaar die buiten de host. Laat de app geïnstalleerd. De slug, bestaande opties, historie in `/data/monitor.sqlite3` en de instelling voor automatische updates blijven behouden. De monitor voegt een aparte tabel voor SMART-controles toe. Eerder ontbrekende metingen kunnen niet worden teruggehaald.
+Werk de bestaande app bij via Home Assistant. Maak vooraf een back-up en bewaar die buiten de host. Laat de app geïnstalleerd. De slug, bestaande opties, historie in `/data/monitor.sqlite3` en de instelling voor automatische updates blijven behouden. De monitor voegt tabellen voor SMART-metingen en beginstanden toe. Eerder ontbrekende metingen kunnen niet worden teruggehaald. Vanaf versie 0.4.1 zijn geen extra rechten nodig voor deze update.
+
+In versie 0.4.1 kon de externe bewaking bij een actuele meting de fout `external: NameError` geven. Deze fout is hersteld. De heartbeat controleert de leeftijd van de laatste meting alleen als je een heartbeat-adres hebt opgegeven.
 
 ### Toegang tot de schijfdienst
 
-Versie 0.4.1 vraagt `host_dbus` aan. Dit geeft de app toegang tot de systeembus van de host, ook als het SMART-veld leeg is. De socketmap wordt alleen-lezen gekoppeld. De bus kan technisch ook beheeropdrachten doorgeven. De monitor gebruikt uitsluitend de UDisks2-dienst om het geselecteerde apparaat op te zoeken en SMART-informatie op te vragen of te verversen. Voor ATA vraagt hij daarbij om slapende schijven met rust te laten.
+Sinds versie 0.4.1 vraagt de app `host_dbus` aan. Dit geeft de app toegang tot de systeembus van de host, ook als het SMART-veld leeg is. De socketmap wordt alleen-lezen gekoppeld. De bus kan technisch ook beheeropdrachten doorgeven. De monitor gebruikt uitsluitend de UDisks2-dienst om het geselecteerde apparaat op te zoeken en SMART-informatie op te vragen of te verversen. Voor ATA vraagt hij daarbij om slapende schijven met rust te laten.
 
 Als de dienst geen bruikbare SMART-informatie biedt, kan `smartctl` bij bestaande apparaattoegang de schijf uitlezen. Voor USB-SATA is er naast SAT een tweede poging met SAT-12 wanneer de adapter een incompatibel commando meldt. Na een melding over slaapstand, een time-out of een SMART-fout stopt de controle. De monitor vraagt geen volledige hardwaretoegang, losse schrijfrechten op schijven, Docker-socket of extra Linux-capabilities aan. Sommige systeemschijven en USB-adapters geven via geen van deze methoden SMART door.
 

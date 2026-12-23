@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import time
 import smart
 import urllib.request
 from urllib.parse import urlsplit
@@ -149,8 +150,11 @@ class External:
             self.queue.append({'ts':ts,'kind':kind,'id':hashlib.sha256(fingerprint.encode()).hexdigest()})
     def tick(self,sample,network,mono):
         if mono-self.last_heartbeat>=30:
-            if sample and time.time()-sample['ts']<=90: self.status['heartbeat']=send(self.heartbeat)
-            elif self.heartbeat: self.status['heartbeat']='stale_sample'
+            if self.heartbeat:
+                if sample and 0 <= time.time()-sample['ts'] <= 90:
+                    self.status['heartbeat'] = send(self.heartbeat)
+                else:
+                    self.status['heartbeat'] = 'stale_sample'
             self.last_heartbeat=mono
         if self.endpoint:
             with self.lock: item=self.queue[0] if self.queue else None

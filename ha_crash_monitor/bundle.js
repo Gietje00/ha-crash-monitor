@@ -62,6 +62,10 @@
       }
       item.append(el('span', info.join(' · '), 'muted'));
       item.append(el('span', gap.observations.join(' · ') || 'Geen duidelijke aanwijzing in de metingen.'));
+      if (gap.smart_notes?.length) {
+        item.append(el('span','SMART vóór en na de onderbreking','comparison-title'));
+        for (const note of gap.smart_notes) item.append(el('span',note,'muted'));
+      }
       rows.append(item);
     }
     target.append(rows);

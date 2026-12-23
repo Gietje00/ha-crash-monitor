@@ -1,3 +1,10 @@
+# 0.4.2
+
+- Herstel de fout `external: NameError` bij externe bewaking. Heartbeat en externe meldingen blijven optioneel.
+- Gebruik de eerste herleidbare SMART-stand per schijf en per teller als beginstand. Meld nieuwe stijgingen één keer per meting. Ontbrekende waarden blijven onbekend.
+- Bekijk grafieken per schijf over 6 uur, 24 uur of maximaal 7 dagen en vergelijk metingen vóór en na een onderbreking.
+- Voeg het SMART-verloop, de beginstanden en vergelijkingen toe aan de bestaande diagnose-ZIP. Behoud historie, instellingen, app-ID en toegangsrechten.
+
 # 0.4.1
 
 - Gebruik `auto` in het veld `smart_device` voor interne en externe schijven. Een bestaand schijfpad blijft één schijf volgen. Gebruik `off` om SMART uit te schakelen.

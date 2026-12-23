@@ -55,8 +55,16 @@ class MonitorTests(unittest.TestCase):
         url=f'http://127.0.0.1:{server.server_port}/'
         with self.assertRaises(urllib.error.HTTPError) as err: urllib.request.urlopen(url+'api/status')
         self.assertEqual(err.exception.code,403)
+        with self.assertRaises(urllib.error.HTTPError) as err: urllib.request.urlopen(url+'api/smart-history')
+        self.assertEqual(err.exception.code,403)
         with patch.object(m,'INGRESS','127.0.0.1'):
             with urllib.request.urlopen(url+'api/status') as r: self.assertTrue(json.load(r)['stale'])
+            with urllib.request.urlopen(url+'api/smart-history?hours=168') as r:
+                data = json.load(r)
+                self.assertEqual(data['hours'],168)
+                self.assertEqual(data['drives'],[])
+            with self.assertRaises(urllib.error.HTTPError) as err: urllib.request.urlopen(url+'api/smart-history?hours=169')
+            self.assertEqual(err.exception.code,400)
             with urllib.request.urlopen(url) as r: self.assertIn(b'HA Crash Monitor',r.read())
             with urllib.request.urlopen(url+'api/export.csv') as r: self.assertIn(b'ram_pct',r.read())
             with self.assertRaises(urllib.error.HTTPError) as err: urllib.request.urlopen(url+'api/history?hours=oops')

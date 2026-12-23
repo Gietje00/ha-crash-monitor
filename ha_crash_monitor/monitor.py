@@ -24,6 +24,7 @@ import advanced as adv
 import logbook
 import reporting
 import smart
+import trends
 
 LOG = logging.getLogger('crash-monitor')
 ROOT = Path(__file__).parent
@@ -182,6 +183,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS smart_history(
                 ts INTEGER NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(ts,device));''')
             c.executescript(logbook.SCHEMA)
+            c.executescript(trends.SCHEMA)
     @contextmanager
     def connect(self):
         with closing(sqlite3.connect(self.path, timeout=5)) as c:
@@ -216,16 +218,29 @@ class Store:
     def sample(self,s):
         with self.connect() as c:
             c.execute('INSERT INTO samples(ts,payload) VALUES (?,?)',(s['ts'],compact(s)))
-    def save_smart(self, readings):
+    def save_smart(self, readings, devices=(), boot=None):
         if not readings:
             return
         # A separate, bounded record per probe instead of repeating all attempts
         # and diagnostic text in every 5-10 second process snapshot.
+        inventory = {item["device"]: item for item in devices}
+        notices = []
         with self.connect() as c:
+            if inventory:
+                # Keep the new point, reference values and any warning in the same transaction.
+                for row in readings:
+                    if row.get("drive_id") and row["device"] in inventory:
+                        notice = trends.save(c, row["drive_id"], inventory[row["device"]], row, boot)
+                        if notice:
+                            notices.append(notice)
+                trends.prune(c, max(r["ts"] for r in readings) - 7 * trends.DAY)
             c.executemany("INSERT OR REPLACE INTO smart_history VALUES (?,?,?)",
                           [(r["ts"], r["device"], compact(r)) for r in readings])
             c.execute("""DELETE FROM smart_history WHERE rowid IN
                          (SELECT rowid FROM smart_history ORDER BY ts DESC,device LIMIT -1 OFFSET 1024)""")
+        if self.on_event:
+            for notice in notices:
+                self.on_event(*notice)
 
     def smart_history(self, since, now):
         with self.connect() as c:
@@ -308,10 +323,11 @@ class Store:
                 c.execute('INSERT OR REPLACE INTO archive VALUES (?,?,?)',(hour,len(samples),gzip.compress(compact(samples).encode(),compresslevel=3)))
         with self.connect() as c:
             c.execute('DELETE FROM smart_history WHERE ts < ?', (now - 86400,))
+            trends.prune(c, now - min(days, 7) * trends.DAY)
             c.execute('DELETE FROM archive WHERE hour < ?',(now-self.archive_days*86400,))
             # Important reports receive priority, but cannot grow unbounded.
-            c.execute("DELETE FROM events WHERE kind NOT IN ('oom','kernel_warning','host_reboot','monitor_interrupted','cloudflare_failure','cloudflare_recovery','tunnel_warning','connectivity_failure','connectivity_recovery','usb_disconnect','usb_reset','usb_timeout','uas_error','filesystem_error','disk_error','disk_missing','disk_returned','usb_speed_drop','disk_readonly','smart_failure','disk_latency','oom_counter','guard_attempt','guard_result') AND ts < ?",(now-90*86400,))
-            c.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY (kind IN (\'oom\',\'kernel_warning\',\'host_reboot\',\'monitor_interrupted\',\'cloudflare_failure\',\'cloudflare_recovery\',\'tunnel_warning\',\'connectivity_failure\',\'connectivity_recovery\',\'usb_disconnect\',\'usb_reset\',\'usb_timeout\',\'uas_error\',\'filesystem_error\',\'disk_error\',\'disk_missing\',\'disk_returned\',\'usb_speed_drop\',\'disk_readonly\',\'smart_failure\',\'disk_latency\',\'oom_counter\',\'guard_attempt\',\'guard_result\')) DESC,ts DESC,id DESC LIMIT 1000)')
+            c.execute("DELETE FROM events WHERE kind NOT IN ('oom','kernel_warning','host_reboot','monitor_interrupted','cloudflare_failure','cloudflare_recovery','tunnel_warning','connectivity_failure','connectivity_recovery','usb_disconnect','usb_reset','usb_timeout','uas_error','filesystem_error','disk_error','disk_missing','disk_returned','usb_speed_drop','disk_readonly','smart_failure','smart_increase','disk_latency','oom_counter','guard_attempt','guard_result') AND ts < ?",(now-90*86400,))
+            c.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY (kind IN (\'oom\',\'kernel_warning\',\'host_reboot\',\'monitor_interrupted\',\'cloudflare_failure\',\'cloudflare_recovery\',\'tunnel_warning\',\'connectivity_failure\',\'connectivity_recovery\',\'usb_disconnect\',\'usb_reset\',\'usb_timeout\',\'uas_error\',\'filesystem_error\',\'disk_error\',\'disk_missing\',\'disk_returned\',\'usb_speed_drop\',\'disk_readonly\',\'smart_failure\',\'smart_increase\',\'disk_latency\',\'oom_counter\',\'guard_attempt\',\'guard_result\')) DESC,ts DESC,id DESC LIMIT 1000)')
         # Reclaim logical space before reaching the SQLite cap; retain event reports.
         for table,key in (('archive','hour'),('samples','id'),('hourly','hour')):
             for _ in range(12):
@@ -330,6 +346,8 @@ class Monitor:
         self.resources=diag.Resources(); self.resource_status={}; self.tunnel_at=0; self.resource_at=0
         self.external=adv.External(options); self.store.on_event=self.external.enqueue
         self.storage_probe=adv.Storage(smart_device=options.get('smart_device',''))
+        self.drive_ids = trends.Identifiers(self.store, self.storage_probe.sys, read('/proc/sys/kernel/random/boot_id'))
+        self.drive_aliases = {}
         self.storage_status={}; self.live_sample={}; self.guard=adv.Guard(options)
         self.last_oom=None; self.last_leak=0; self.last_smart_state={}
         self.effective_interval=self.interval
@@ -454,7 +472,15 @@ class Monitor:
             self.stop.wait(10)
     def storage_snapshot(self):
         inventory = self.storage_status
-        health = self.storage_probe.probe.snapshot(inventory.get("devices", []), time.monotonic())
+        devices = inventory.get("devices", [])
+        health = self.storage_probe.probe.snapshot(devices, time.monotonic())
+        aliases = self.drive_aliases
+        by_name = {d["device"]: aliases.get(smart.identity(d)) for d in devices}
+        def tagged(row):
+            pair = by_name.get(row.get("device"))
+            return dict(row, drive_id=pair[0], scope=pair[1]) if pair else row
+        health["smart_drives"] = [tagged(r) for r in health["smart_drives"]]
+        health["smart"] = tagged(health["smart"])
         return {**inventory, **health}
 
     def smart_tick(self, mono):
@@ -463,8 +489,16 @@ class Monitor:
         self.last_smart_state = {key: value for key, value in self.last_smart_state.items()
                                  if key in connected.values()}
         fresh = self.storage_probe.probe.refresh(devices, mono, self.stop)
+        # A USB device can vanish or be replaced while UDisks is responding.
+        current = self.storage_status.get("devices", [])
+        present = {smart.identity(d) for d in current}
+        fresh = [r for r in fresh if connected.get(r["device"]) in present]
+        aliases = self.drive_ids.resolve(current, fresh)
+        self.drive_aliases = {smart.identity(d): aliases[d["device"]] for d in current if d["device"] in aliases}
         if not fresh:
             return
+        fresh = [dict(r, drive_id=aliases[r["device"]][0], scope=aliases[r["device"]][1])
+                 if r["device"] in aliases else r for r in fresh]
         writable = self.store.writable()
         for row in fresh:
             name, state, ts = row["device"], row["state"], row["ts"]
@@ -478,7 +512,7 @@ class Monitor:
             if state in ("ok", "failing"):
                 self.last_smart_state[key] = state
         if writable:
-            self.store.save_smart(fresh)
+            self.store.save_smart(fresh, devices, self.drive_ids.boot)
 
     def smart_loop(self):
         while not self.stop.is_set():
@@ -602,6 +636,11 @@ class Handler(BaseHTTPRequestHandler):
                 else: self.send_body(payload,'application/gzip',filename=f'metingen-{hour}.json.gz')
             elif path=='/api/events': self.js(monitor.store.events())
             elif path=='/api/storage-events': self.js(monitor.store.storage_events())
+            elif path=='/api/smart-history':
+                hours = int(parse_qs(u.query).get("hours", ["24"])[0])
+                if hours not in (6, 24, 168):
+                    raise ValueError("period")
+                self.js(trends.history(monitor.store, int(time.time()), min(hours, monitor.days * 24)))
             elif path=='/api/history':
                 hours=max(1,min(168,int(parse_qs(u.query).get('hours',['24'])[0]))); now=int(time.time())
                 self.js(monitor.store.graph(now-hours*3600,now))

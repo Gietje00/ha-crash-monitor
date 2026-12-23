@@ -46,3 +46,17 @@
 .drive-stats dd { font-weight:600; font-variant-numeric:tabular-nums; margin:0; font-size:17px; }
 #usbtab[aria-pressed=true], #memtab[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
 @media(max-width:480px) { #usbtab,#memtab { font-size:13px; padding:8px; } }
+
+.comparison-title { font-weight:650; margin-top:10px; }
+#smartalerts { background:var(--bg); }
+.drive-stats dd.unknown { color:var(--muted); font-size:14px; font-weight:500; }
+.trend-tools { display:flex; flex-wrap:wrap; gap:8px; max-width:100%; }
+.trend-tools select { max-width:100%; min-width:0; font-size:14px; }
+#smartgraphs { margin-bottom:22px; overflow-wrap:anywhere; }
+.smart-chart svg { display:block; width:100%; max-height:150px; }
+.trend-axis,.trend-counter { display:flex; justify-content:space-between; gap:3px 8px; flex-wrap:wrap; }
+.trend-axis,.trend-counter .muted { font-size:12px; }
+.trend-counter { border-top:1px solid var(--line); margin-top:10px; padding-top:9px; }
+.trend-counter .muted { flex-basis:100%; }
+.trend-counter .increased { font-weight:650; color:var(--warn); }
+@media(max-width:480px) { .trend-tools { width:100%; } .trend-tools select { flex:1 1 36%; } #smartmetric { flex-basis:59%; } }

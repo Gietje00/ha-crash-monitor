@@ -7,6 +7,7 @@ import zlib
 
 import advanced
 import logbook
+import trends
 from zoneinfo import ZoneInfo
 
 ZONE = ZoneInfo("Europe/Amsterdam")
@@ -26,7 +27,7 @@ SIGNALS = {
     "network": "Verbindingsfouten gemeten",
 }
 STORAGE = {"usb_disconnect", "usb_reset", "usb_timeout", "uas_error", "filesystem_error",
-           "disk_error", "disk_missing", "usb_speed_drop", "disk_readonly", "smart_failure", "disk_latency"}
+           "disk_error", "disk_missing", "usb_speed_drop", "disk_readonly", "smart_failure", "smart_increase", "disk_latency"}
 METRICS = ("cpu_pct", "ram_pct", "ram_available", "swap_pct", "temperature_c", "memory_psi_avg10",
            "io_psi_avg10", "iowait_pct", "disk_busy_pct", "disk_read_await_ms", "disk_write_await_ms",
            "ffmpeg_rss_mib", "oom_kill")
@@ -169,6 +170,14 @@ def analyze(store, now, interval, days, options):
                 begin = left
             item = detail(db, left, right, begin, options)
             if item:
+                # The first reading on recovery is useful for comparison only.
+                # Never add a warning detected after a gap to its pre-gap signals.
+                end = min(right + WINDOW, gaps[i+1][0] if i+1 < len(gaps) else now)
+                pairs = trends.compare(db, left, right, item["boot_before"], item["boot_after"],
+                                       begin, end, item["boot_ts"])
+                item["smart_comparisons"] = pairs
+                item["smart_notes"] = [trends.comparison_text(pair) for pair in pairs] or [
+                    "Geen vergelijkbare SMART-metingen rond deze onderbreking."]
                 incidents.append(item)
     repeated = Counter(signal for item in incidents for signal in item["signals"])
     patterns = [f"{SIGNALS[key]} bij {n} van {len(incidents)} onderbrekingen"

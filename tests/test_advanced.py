@@ -77,3 +77,34 @@ class AdvancedTests(unittest.TestCase):
             result=store.storage_events()
             self.assertEqual(result['counts'],{'usb_reset':2})
             self.assertEqual(len(result['events']),2)
+
+    def test_external_disabled_after_first_real_sample(self):
+        external = a.External({})
+        import time
+        external.tick({'ts': int(time.time())}, {}, 300)
+        self.assertEqual(external.status['heartbeat'], 'disabled')
+        self.assertEqual(external.status['events'], 'disabled')
+        self.assertEqual(external.status['queued'], 0)
+
+    def test_external_enabled_after_first_real_sample(self):
+        import time
+        cfg = {'heartbeat_url':'https://example.test/beat','external_event_url':'https://example.test/events'}
+        external = a.External(cfg)
+        current = int(time.time())
+        sample = {'ts':current,'ram_pct':55.7}
+        net = {'core': {'state':'reachable'}}
+        external.enqueue(current,'smart_failure','sample')
+        with patch.object(a,'send',return_value='ok') as send:
+            external.tick(sample,net,30)
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(send.call_args_list[0].args[0],cfg['heartbeat_url'])
+            self.assertEqual(send.call_args_list[1].args[0],cfg['external_event_url'])
+            self.assertEqual(send.call_args_list[1].args[1]['kind'],'smart_failure')
+            self.assertEqual(external.status['queued'],0)
+            external.tick(sample,net,35)
+            self.assertEqual(send.call_count,2)
+            external.tick({'ts':current-100},net,60)
+            self.assertEqual(external.status['heartbeat'],'stale_sample')
+            self.assertEqual(send.call_count,2)
+            external.tick(sample,net,90)
+            self.assertEqual(send.call_count,3)

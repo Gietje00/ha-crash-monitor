@@ -30,7 +30,8 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue({"zip", "zipstate", "sessions", "logstate", "diagnosistitle", "incidents", "csv"} <= set(page.ids))
         self.assertEqual(page.scripts, ["dashboard.js", "bundle.js"])
         dockerfile = (APP / "Dockerfile").read_text()
-        for asset in page.scripts + ["dashboard.html", "dashboard.css", "reporting.py", "analysis.py", "logbook.py"]:
+        self.assertTrue({"smartwindow", "smartmetric", "smartgraphs", "smartalerts"} <= set(page.ids))
+        for asset in page.scripts + ["dashboard.html", "dashboard.css", "reporting.py", "analysis.py", "logbook.py", "trends.py"]:
             self.assertTrue((APP / asset).exists())
             self.assertIn(asset, dockerfile)
 

@@ -12,7 +12,7 @@ const svgNS='http://www.w3.org/2000/svg';
 function svgEl(tag,attrs,text){const e=document.createElementNS(svgNS,tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);if(text!==undefined)e.textContent=text;return e}
 function chart(id,data,keys,max){const root=$(id);root.replaceChildren();if(!data.length){root.append(el('p','Nog geen historie beschikbaar.','muted'));return}const w=640,h=id==='ffgraph'?136:190,pad=40,right=12,top=10,bottom=28;const now=Date.now()/1000,begin=now-Number($('hours').value)*3600;const sx=t=>pad+(w-pad-right)*Math.max(0,Math.min(1,(t-begin)/(now-begin)));const sy=v=>h-bottom-(h-top-bottom)*v/max;const svg=svgEl('svg',{viewBox:`0 0 ${w} ${h}`,role:'img','aria-label':id==='ffgraph'?'Historisch FFmpeg-geheugen':'Historische RAM-, swap- en CPU-belasting'});for(let i=0;i<=4;i++){const value=max*i/4,y=sy(value);svg.append(svgEl('line',{x1:pad,y1:y,x2:w-right,y2:y,stroke:'var(--line)'}),svgEl('text',{x:pad-5,y:y+4,'text-anchor':'end',fill:'var(--muted)','font-size':10},Math.round(value)))}for(let i=0;i<=3;i++){const t=begin+(now-begin)*i/3;svg.append(svgEl('text',{x:sx(t),y:h-5,'text-anchor':i===0?'start':i===3?'end':'middle',fill:'var(--muted)','font-size':10},new Date(t*1000).toLocaleString('nl-NL',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'})))}const gap=Math.max(refreshEvery/1000*3,(now-begin)/720*3,45);for(const [key,color] of keys){let path='',last=null;for(const p of data){if(p[key]==null){last=null;continue}const x=sx(p.ts),y=sy(p[key]);if(last===null||p.ts-last>gap){path+=`M ${x} ${y} l 0.1 0 `}else path+=`L ${x} ${y} `;last=p.ts}svg.append(svgEl('path',{d:path,stroke:`var(--${color})`,'stroke-width':2,fill:'none','stroke-linejoin':'round'}))}root.append(svg)}
 async function history(){const data=await api('api/history?hours='+$('hours').value);chart('graph',data,[['ram_pct','ram'],['swap_pct','swap'],['cpu_pct','cpu']],100);const max=Math.max(128,...data.map(p=>p.ffmpeg_rss_mib||0));chart('ffgraph',data,[['ffmpeg_rss_mib','ff']],Math.ceil(max/128)*128);latestGraph=Date.now()}
-const kinds={memory_pressure:'Hoge geheugendruk',swap_warning:'Swap-waarschuwing',disk_latency:'Aanhoudende schijflatentie',usb_disconnect:'USB losgekoppeld',usb_reset:'USB-reset',usb_timeout:'USB-timeout',uas_error:'UAS-fout',filesystem_error:'Bestandssysteemfout',disk_error:'Schijffout',usb_connect:'USB aangesloten',disk_missing:'Schijf verdwenen',disk_returned:'Schijf verschenen',usb_speed_drop:'USB-snelheid gedaald',disk_readonly:'Schijf alleen-lezen',smart_failure:'SMART-fout',memory_growth:'Geheugengroei (indicatie)',oom_counter:'OOM-teller gestegen',guard_attempt:'FFmpeg-bescherming',guard_result:'Resultaat bescherming',oom:'Geheugentekort / OOM',host_reboot:'Host opnieuw gestart',monitor_interrupted:'Monitor onderbroken',ram_warning:'RAM-waarschuwing',ffmpeg_warning:'FFmpeg-waarschuwing',kernel_warning:'Kernelwaarschuwing'};
+const kinds={memory_pressure:'Hoge geheugendruk',swap_warning:'Swap-waarschuwing',disk_latency:'Aanhoudende schijflatentie',usb_disconnect:'USB losgekoppeld',usb_reset:'USB-reset',usb_timeout:'USB-timeout',uas_error:'UAS-fout',filesystem_error:'Bestandssysteemfout',disk_error:'Schijffout',usb_connect:'USB aangesloten',disk_missing:'Schijf verdwenen',disk_returned:'Schijf verschenen',usb_speed_drop:'USB-snelheid gedaald',disk_readonly:'Schijf alleen-lezen',smart_failure:'SMART-fout',smart_increase:'SMART-teller gestegen',memory_growth:'Geheugengroei (indicatie)',oom_counter:'OOM-teller gestegen',guard_attempt:'FFmpeg-bescherming',guard_result:'Resultaat bescherming',oom:'Geheugentekort / OOM',host_reboot:'Host opnieuw gestart',monitor_interrupted:'Monitor onderbroken',ram_warning:'RAM-waarschuwing',ffmpeg_warning:'FFmpeg-waarschuwing',kernel_warning:'Kernelwaarschuwing'};
 async function events(){const data=await api('api/events');const root=$('events');root.replaceChildren();if(!data.length)root.append(el('p','Geen geregistreerde gebeurtenissen.','muted'));for(const e of data){const div=el('article',undefined,'event'),txt=el('div');txt.append(el('strong',kinds[e.kind]||e.kind),el('p',when(e.ts),'muted'),el('p',e.detail));const btn=el('button','Rapport JSON');btn.addEventListener('click',()=>download('api/report/'+e.id,'crashrapport-'+e.id+'.json',true));div.append(txt,btn);root.append(div)}}
 async function download(path,name,allowText){const status=$('exportstatus');try{const r=await fetch(path,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const blob=await r.blob();const url=URL.createObjectURL(blob);const a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);status.textContent='Rapport opgehaald. Controleer je downloads.';if(allowText){$('reporttext').value=await blob.text();$('reporttext').hidden=false;status.textContent+=' Je kunt de JSON hieronder ook kopiëren.'}}catch(e){status.textContent='Download mislukt: '+e.message}}
 function diagnostics(d){const s=d.sample||{}, net=$('connectivity');net.replaceChildren();for(const [name,v] of Object.entries(d.connectivity||{})){const state={reachable:'Bereikbaar',failure:'Fout',disabled:'Uitgeschakeld',invalid_url:'Ongeldige URL'}[v.state]||'Onbekend';net.append(el('p',name+': '+state+(v.http_status?' · HTTP '+v.http_status:'')+(v.cloudflare_code?' · Cloudflare '+v.cloudflare_code:'')+(v.ray_id?' · Ray '+v.ray_id:'')+(v.error?' · '+v.error:'')+(v.latency_ms!=null?' · '+v.latency_ms+' ms':'')+(v.ts?' · '+when(v.ts):'')));}const st=d.storage||{};$('storage').textContent='Database + WAL: '+gib(st.physical_bytes)+' / '+gib(st.max_bytes)+' · Actief: '+gib(st.used_bytes)+' · Vrij: '+gib(st.free_bytes)+' · Archiefuren: '+fmt(st.archive_hours);const hw=$('hardware');hw.replaceChildren();for(const [label,k,unit] of [['I/O-wacht','iowait_pct','%'],['Swap in','swap_in_kib_s',' KiB/s'],['Swap uit','swap_out_kib_s',' KiB/s'],['Geheugendruk','memory_psi_avg10','%'],['I/O-druk','io_psi_avg10','%'],['SSD lezen','disk_read_kib_s',' KiB/s'],['SSD schrijven','disk_write_kib_s',' KiB/s'],['Leeslatentie','disk_read_await_ms',' ms'],['Schrijflatentie','disk_write_await_ms',' ms'],['Schijf bezig','disk_busy_pct','%']])hw.append(el('p',label+': '+fmt(s[k],unit)));const res=$('resources');res.replaceChildren();const info=d.resources||{};if(info.ts)res.append(el('p','Laatste controle '+when(info.ts)+(info.limited?' · beperkte lijst':''),'muted'));for(const a of info.items||[])res.append(el('p',a.name+' · '+(a.unavailable?'Niet beschikbaar':fmt(a.memory_mib,' MiB')+' · '+fmt(a.cpu_pct,'% CPU'))));if(!res.children.length)res.append(el('p','Nog geen Supervisor-statistieken.','muted'));const c=$('containers');c.replaceChildren();for(const v of (s.containers||[]))c.append(el('p',v.container_id+' · '+fmt(v.rss_mib,' MiB RSS')+' · '+fmt(v.cpu_pct,'% CPU')+' · '+v.processes+' PID'));if(!c.children.length)c.append(el('p','Geen zichtbare containergroepen.','muted'));}
@@ -46,15 +46,21 @@ function driveCard(item, reading) {
     ['Slechte sectoren',reading.bad_sectors,''],['Onveilige stops',reading.unsafe_shutdowns,''],
     ['Bedrijfsuren',reading.power_on_hours,''],['Foutenlog',reading.error_log_entries,''],
     ['Kritieke signalen',reading.critical_warnings,''],['Attributen onder grens',reading.attributes_failing,'']];
-  for (const [id,value] of Object.entries(reading.attributes || {})) {
-    if (counterNames[id]) values.push([counterNames[id],value,'']);
+  const known = ['ok','warning','failing','partial'].includes(state);
+  for (const [id,label] of Object.entries(counterNames)) {
+    const value = reading.attributes?.[id];
+    if (value != null || (known && item.device?.startsWith('sd') && ['188','199'].includes(id))) {
+      values.push([label,value,'']);
+    }
   }
   if (state !== 'ok') card.append(el('p',reading.message || 'Geen bruikbare SMART-meting.'));
   const stats = el('dl',undefined,'drive-stats');
   for (const [label,value,unit] of values) {
-    if (value == null) continue;
+    if (value == null && !['Temperatuur','Slijtage','Opdrachttime-outs','CRC-fouten'].includes(label)) continue;
+    if (value == null && !known) continue;
     const field = el('div');
-    field.append(el('dt',label),el('dd',fmt(value,unit)));
+    field.append(el('dt',label),el('dd',value == null ? 'Onbekend' : fmt(value,unit),
+      value == null ? 'unknown' : ''));
     stats.append(field);
   }
   if (stats.children.length) card.append(stats);
@@ -102,6 +108,144 @@ function advanced(d) {
   storagePanel(d);
   const mem=$('advancedmem');mem.replaceChildren();for(const line of ['OOM-teller (hostboot): '+fmt(s.oom_kill),'Meetinterval: '+fmt(d.effective_interval,' s'),'Noodbeveiliging: '+d.guard,'Externe heartbeat: '+(d.external?.heartbeat||'onbekend'),'Externe foutregistratie: '+(d.external?.events||'onbekend')+' · wachtrij '+fmt(d.external?.queued)+' · vervallen '+fmt(d.external?.dropped)])mem.append(el('p',line));const growth=$('growth');growth.replaceChildren();if(!s.host_pid_visible){growth.append(el('p','Hostprocessen niet zichtbaar.'));return}for(const p of [...new Map([...(s.ffmpeg||[]),...(s.top||[])].map(p=>[p.pid,p])).values()])growth.append(el('p',p.label+' · PID '+p.pid+' · piek '+fmt(p.peak_mib,' MiB')+' · swap '+fmt(p.swap_mib,' MiB')+' · groei '+fmt(p.growth_window_mib,' MiB')+' / '+fmt(p.growth_window_s,' s')+' · leeftijd '+fmt(p.age_s,' s')+' · ouder '+(p.parent_name||'—')));}
 for(const [id,other,view,hide] of [['usbtab','memtab','usbview','memview'],['memtab','usbtab','memview','usbview']])$(id).addEventListener('click',()=>{$(view).hidden=false;$(hide).hidden=true;$(id).setAttribute('aria-pressed','true');$(other).setAttribute('aria-pressed','false')});
-async function storageEvents(){const data=await api('api/storage-events');const usb=$('usbevents'), counts=$('usbcounts');usb.replaceChildren();counts.replaceChildren();for(const key of ['usb_reset','usb_disconnect','usb_timeout','uas_error','disk_error','filesystem_error','disk_readonly','disk_latency','smart_failure','usb_speed_drop'])counts.append(el('p',(kinds[key]||key)+': '+(data.counts[key]||0)+' geregistreerd'));for(const e of data.events.slice(0,30)){const p=el('p',when(e.ts)+' · '+(kinds[e.kind]||e.kind)+' · '+e.detail+' ');const b=el('button','Rapport JSON');b.addEventListener('click',()=>download('api/report/'+e.id,'crashrapport-'+e.id+'.json',true));p.append(b);usb.append(p)}if(!usb.children.length)usb.append(el('p','Geen opgeslagen USB-/opslagmeldingen. Dit is geen bewijs dat er geen fouten waren.','muted'));}
-async function refresh(){if(busy)return;busy=true;try{const d=await api('api/status');refreshEvery=d.interval*1000;diagnostics(d);advanced(d);const s=d.sample;$('status').textContent=d.stale?'Meting ontbreekt of verouderd':'Laatste meting '+when(s.ts);const warnings=[];if(d.stale)warnings.push('Geen recente metingen. Controleer het add-onlog.');if(s&&!s.host_pid_visible)warnings.push('Hostprocessen niet zichtbaar. Zet uitsluitend bij deze add-on de beveiligde modus uit en herstart de add-on.');if(d.journal_ok!==true)warnings.push('Hostjournal nog niet beschikbaar of niet leesbaar. Kernelcrashes kunnen ontbreken.');for(const [key,value] of Object.entries(d.errors))warnings.push(key+': '+value);$('notice').hidden=!warnings.length;$('notice').textContent=warnings.join('\n');if(s){metrics(s);rows('fftable',s.ffmpeg,s.host_pid_visible);rows('processes',s.top,s.host_pid_visible);$('ffsummary').textContent=s.host_pid_visible?`${s.ffmpeg_count} processen · totaal ${fmt(s.ffmpeg_rss_mib,' MiB RSS')}`:'Hostprocessen niet zichtbaar';$('processsummary').textContent=`${s.process_count} zichtbare PID's · ${s.unread_processes} niet gelezen of inmiddels gestopt`;}$('footer').textContent=`Meetinterval ${d.interval}s · Historie maximaal ${d.retention_days} dagen; ouder wordt gearchiveerd · Automatisch ingrijpen: ${d.guard}`;if(Date.now()-latestGraph>30000)await history();await events();await storageEvents()}catch(e){$('status').textContent='Dashboardverbinding onderbroken';$('notice').hidden=false;$('notice').textContent='Geen actuele gegevens: '+e.message}finally{busy=false;setTimeout(refresh,refreshEvery)}}
-$('hours').addEventListener('change',()=>history().catch(e=>{$('notice').hidden=false;$('notice').textContent=e.message}));$('csv').addEventListener('click',()=>download('api/export.csv','ha-crash-monitor-24h.csv',false));refresh();
+async function storageEvents(){const data=await api('api/storage-events');smartAlerts(data.events);const usb=$('usbevents'), counts=$('usbcounts');usb.replaceChildren();counts.replaceChildren();for(const key of ['usb_reset','usb_disconnect','usb_timeout','uas_error','disk_error','filesystem_error','disk_readonly','disk_latency','smart_failure','smart_increase','usb_speed_drop'])counts.append(el('p',(kinds[key]||key)+': '+(data.counts[key]||0)+' geregistreerd'));for(const e of data.events.slice(0,30)){const p=el('p',when(e.ts)+' · '+(kinds[e.kind]||e.kind)+' · '+e.detail+' ');const b=el('button','Rapport JSON');b.addEventListener('click',()=>download('api/report/'+e.id,'crashrapport-'+e.id+'.json',true));p.append(b);usb.append(p)}if(!usb.children.length)usb.append(el('p','Geen opgeslagen USB-/opslagmeldingen. Dit is geen bewijs dat er geen fouten waren.','muted'));}
+async function refresh(){if(busy)return;busy=true;try{const d=await api('api/status');refreshEvery=d.interval*1000;diagnostics(d);advanced(d);refreshTrends(d.storage_health);const s=d.sample;$('status').textContent=d.stale?'Meting ontbreekt of verouderd':'Laatste meting '+when(s.ts);const warnings=[];if(d.stale)warnings.push('Geen recente metingen. Controleer het add-onlog.');if(s&&!s.host_pid_visible)warnings.push('Hostprocessen niet zichtbaar. Zet uitsluitend bij deze add-on de beveiligde modus uit en herstart de add-on.');if(d.journal_ok!==true)warnings.push('Hostjournal nog niet beschikbaar of niet leesbaar. Kernelcrashes kunnen ontbreken.');for(const [key,value] of Object.entries(d.errors))warnings.push(key+': '+value);$('notice').hidden=!warnings.length;$('notice').textContent=warnings.join('\n');if(s){metrics(s);rows('fftable',s.ffmpeg,s.host_pid_visible);rows('processes',s.top,s.host_pid_visible);$('ffsummary').textContent=s.host_pid_visible?`${s.ffmpeg_count} processen · totaal ${fmt(s.ffmpeg_rss_mib,' MiB RSS')}`:'Hostprocessen niet zichtbaar';$('processsummary').textContent=`${s.process_count} zichtbare PID's · ${s.unread_processes} niet gelezen of inmiddels gestopt`;}$('footer').textContent=`Meetinterval ${d.interval}s · Historie maximaal ${d.retention_days} dagen; ouder wordt gearchiveerd · Automatisch ingrijpen: ${d.guard}`;if(Date.now()-latestGraph>30000)await history();await events();await storageEvents()}catch(e){$('status').textContent='Dashboardverbinding onderbroken';$('notice').hidden=false;$('notice').textContent='Geen actuele gegevens: '+e.message}finally{busy=false;setTimeout(refresh,refreshEvery)}}
+$('hours').addEventListener('change',()=>history().catch(e=>{$('notice').hidden=false;$('notice').textContent=e.message}));$('csv').addEventListener('click',()=>download('api/export.csv','ha-crash-monitor-24h.csv',false));
+
+// Graphs use the source's measurement time. Changing the view never polls a disk.
+let trendState = null, trendHealth = {}, trendStamp = '', trendRefresh = 0, trendRequest = 0;
+const metricControl = $('smartmetric'), periodControl = $('smartwindow');
+const unitFor = key => ({temperature_c:' °C', percentage_used:'%', power_on_hours:' u'}[key] || '');
+const timeLabel = ts => new Date(ts*1000).toLocaleString('nl-NL',
+  {day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+
+function smartAlerts(events) {
+  const box = $('smartalerts');
+  const recent = events.filter(e=>e.kind === 'smart_increase' && e.ts >= Date.now()/1000-86400);
+  box.hidden = !recent.length;
+  const message = recent.slice(0,3).map(e=>when(e.ts)+' · '+e.detail).join('\n');
+  const text = recent.length ? 'SMART-teller gestegen in de afgelopen 24 uur\n'+message : '';
+  if (box.textContent !== text) box.textContent = text;
+}
+
+function trendChart(points,key,label,start,end) {
+  const root = el('div',undefined,'smart-chart');
+  const valid = points.filter(p=>Number.isFinite(p.values[key]));
+  if (!valid.length) {
+    root.append(el('p',label+' niet beschikbaar in deze periode.','muted'));
+    return root;
+  }
+  const numbers = valid.map(p=>p.values[key]);
+  const low = Math.min(...numbers), high = Math.max(...numbers);
+  const x = t => 10 + 308 * (t-start)/Math.max(1,end-start);
+  const y = n => low === high ? 46 : 78-64*(n-low)/(high-low);
+  const unit = unitFor(key), last = valid[valid.length-1];
+  const value = fmt(last.values[key],unit);
+  const range = low === high ? 'constant' : fmt(low,unit)+' – '+fmt(high,unit);
+  const desc = label+' · '+value+' op '+when(last.measured_ts);
+  root.append(el('p',desc));
+  if (valid.length === 1) {
+    root.append(el('p','Eén meting. De grafiek verschijnt bij de volgende waarde.','muted'));
+    return root;
+  }
+  const svg = svgEl('svg',{viewBox:'0 0 328 92',role:'img','aria-label':desc+' · '+range});
+  for (const height of [14,46,78]) {
+    svg.append(svgEl('line',{x1:10,x2:318,y1:height,y2:height,stroke:'var(--line)'}));
+  }
+  let path = '', previous, firstInSegment = false;
+  const dots = [];
+  function mark(point) {
+    const circle = svgEl('circle',{cx:x(point.measured_ts),cy:y(point.values[key]),r:3.2,
+      fill:point.delta?.[key]?.delta ? 'var(--warn)' : 'var(--accent)'});
+    circle.append(svgEl('title',{},when(point.measured_ts)+' · '+fmt(point.values[key],unit)));
+    dots.push(circle);
+  }
+  for (const point of points) {
+    const value = point.values[key];
+    const linked = previous && !point.break_before && !point.delta?.[key]?.reset &&
+      point.measured_ts - previous.measured_ts < 1800;
+    if (!Number.isFinite(value)) {
+      if (previous && !firstInSegment) mark(previous);
+      previous = null;
+      continue;
+    }
+    if (!linked && previous && !firstInSegment) mark(previous);
+    path += (linked ? 'L' : 'M')+x(point.measured_ts).toFixed(2)+' '+y(value).toFixed(2)+' ';
+    firstInSegment = !linked;
+    if (!linked || point.delta?.[key]?.delta || point === last) mark(point);
+    previous = point;
+  }
+  svg.append(svgEl('path',{d:path,stroke:'var(--accent)','stroke-width':2,fill:'none'}),...dots);
+  const axis = el('div',undefined,'trend-axis muted');
+  axis.append(el('span',timeLabel(start)),el('span',timeLabel(end)));
+  root.append(el('p',fmt(valid.length)+' metingen · '+range,'muted'),svg,axis);
+  return root;
+}
+
+function drawTrends(data,key,health) {
+  const root = $('smartgraphs');
+  root.replaceChildren();
+  $('smartperiod').textContent = 'Laatste '+fmt(data.hours)+' uur. Onderbrekingen en ontbrekende waarden blijven open.';
+  if (!data.drives.length) {
+    root.append(el('p','Geen bewaarde SMART-metingen in deze periode.','muted'));
+    return;
+  }
+  const active = new Set((health.smart_drives || []).map(r=>r.drive_id).filter(Boolean));
+  const start = Math.min(...data.drives.map(d=>d.points[0].measured_ts));
+  const end = Math.max(data.ts,...data.drives.map(d=>d.points[d.points.length-1].measured_ts));
+  for (const drive of data.drives) {
+    const card = el('article',undefined,'drive');
+    const latest = drive.points[drive.points.length-1];
+    const title = drive.device+(active.has(drive.drive_id) ? '' : ' · historische reeks');
+    card.append(el('strong',title));
+    if (drive.scope === 'connection') card.append(el('p','Alleen herkenbaar binnen deze opstartsessie en aansluiting.','muted'));
+    card.append(trendChart(drive.points,key,data.metrics[key],start,end));
+    for (const [id,base] of Object.entries(drive.baseline)) {
+      const current = latest.values[id], change = drive.delta[id];
+      if (!['188','199',key].includes(id) && !change?.reset && !(current > base.value)) continue;
+      let status = 'Eerste meting';
+      if (current == null) status = 'Laatste waarde onbekend';
+      else if (change?.reset) status = 'Lagere waarde · nieuwe beginstand';
+      else if (change) status = 'Nu '+fmt(current)+' · '+(current > base.value ? '+'+fmt(current-base.value) : 'ongewijzigd');
+      const row = el('div',undefined,'trend-counter');
+      row.append(el('strong',data.metrics[id]),el('span',status,current > base.value ? 'increased' : ''));
+      row.append(el('span','Beginstand '+fmt(base.value)+' op '+timeLabel(base.measured_ts),'muted'));
+      card.append(row);
+    }
+    root.append(card);
+  }
+}
+
+async function refreshTrends(health,force=false) {
+  trendHealth = health || {};
+  const stamp = JSON.stringify((trendHealth.smart_drives || []).map(r=>[r.drive_id,r.ts,r.state]));
+  if (!force && stamp === trendStamp && Date.now()-trendRefresh < 60000) return;
+  trendStamp = stamp;
+  trendRefresh = Date.now();
+  const request = ++trendRequest;
+  try {
+    const data = await api('api/smart-history?hours='+periodControl.value);
+    if (request !== trendRequest) return;
+    if (!trendState) {
+      const selected = metricControl.value;
+      metricControl.replaceChildren();
+      for (const [id,title] of Object.entries(data.metrics)) {
+        const option = el('option',title);
+        option.value = id;
+        metricControl.append(option);
+      }
+      metricControl.value = selected || 'temperature_c';
+    }
+    trendState = data;
+    drawTrends(data,metricControl.value,trendHealth);
+  } catch {
+    if (request !== trendRequest) return;
+    trendState = null;
+    $('smartgraphs').replaceChildren();
+    $('smartperiod').textContent = 'SMART-historie tijdelijk niet beschikbaar.';
+  }
+}
+metricControl.addEventListener('change',()=>{if (trendState) drawTrends(trendState,metricControl.value,trendHealth);});
+periodControl.addEventListener('change',()=>refreshTrends(trendHealth,true));
+
+refresh();

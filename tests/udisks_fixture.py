@@ -10,12 +10,16 @@ from gi.repository import Gio, GLib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ha_crash_monitor"))
 import smart
+import trends
 
 BUS = os.environ["DBUS_SESSION_BUS_ADDRESS"]
 BLOCK = smart.UDISKS + ".Block"
 DRIVE = smart.BASE + "/drives/FAKE_UNIT_TEST"
 block_xml = f"""<node><interface name="{BLOCK}">
   <property name="Drive" type="o" access="read"/>
+</interface></node>"""
+drive_xml = f"""<node><interface name="{smart.UDISKS}.Drive">
+  <property name="WWN" type="s" access="read"/>
 </interface></node>"""
 ata_xml = f"""<node><interface name="{smart.ATA}">
   <property name="SmartUpdated" type="t" access="read"/>
@@ -29,6 +33,7 @@ ata_xml = f"""<node><interface name="{smart.ATA}">
 </interface></node>"""
 now = int(time.time())
 props = {"Drive": GLib.Variant("o", DRIVE), "SmartUpdated": GLib.Variant("t", 0),
+         "WWN": GLib.Variant("s", "0x50abcd3212345678"),
          "SmartSupported": GLib.Variant("b", True), "SmartEnabled": GLib.Variant("b", True),
          "SmartFailing": GLib.Variant("b", False), "SmartTemperature": GLib.Variant("d", 303.15)}
 methods = []
@@ -54,7 +59,7 @@ def method_call(connection, sender, path, interface, method, params, invocation)
 connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 connection.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                      "RequestName", GLib.Variant("(su)", (smart.UDISKS, 0)), None, Gio.DBusCallFlags.NONE, 2000, None)
-for path, xml in [(smart.BASE + "/block_devices/sdb", block_xml), (DRIVE, ata_xml)]:
+for path, xml in [(smart.BASE + "/block_devices/sdb", block_xml), (DRIVE, ata_xml), (DRIVE, drive_xml)]:
     interface = Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0]
     connection.register_object(path, interface, method_call, get_property, None)
 loop = GLib.MainLoop()
@@ -69,6 +74,8 @@ def session_command(args, timeout):
 def read():
     try:
         with patch.object(smart, "run", side_effect=session_command):
+            drive = trends.hardware_key(Path(__file__).parent, {"device":"sdb","transport":"usb"}, True)
+            assert drive == ("wwn","50abcd3212345678"), drive
             return smart.udisks("sdb", now)
     finally:
         GLib.idle_add(loop.quit)

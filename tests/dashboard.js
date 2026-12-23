@@ -28,7 +28,8 @@ const title = 'Volledig diagnoserapport downloaden';
 $('zip').append(el('span', title));
 const zero = {state:'ontbreekt'};
 const session = {offset:0, sources:{host:{state:'beschikbaar',lines:80},core:zero,kernel:zero,supervisor:zero}};
-const fixture = {analysis:{incidents:[{last_ts:120, first_ts:360, boot_ts:300, metrics:{}, observations:[]}],
+const fixture = {analysis:{incidents:[{last_ts:120, first_ts:360, boot_ts:300, metrics:{}, observations:[],
+                            smart_notes:['sda · Opdrachttime-outs 39 → 40 (+1)']}],
                             count_24h:1,patterns:[],note:'test'},
                  logs:{sessions:[session],updated:450}};
 let answer;
@@ -46,6 +47,7 @@ vm.runInNewContext(source,context);
 async function test(){
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal($('diagnosistitle').textContent,'1 onderbreking');
+  assert.match(JSON.stringify($('incidents')),/39 → 40/);
   assert.match($('logstate').textContent,/1\/4/);
   const filename='HA-Crash-Diagnose-2026-01-03-1234.zip';
   answer={ok:true,headers:new Map([['Content-Type','application/zip'],
@@ -76,6 +78,7 @@ function testDiskCards() {
   const nodes = new Map();
   const document = {
     createElement: tag => el(tag),
+    createElementNS: (namespace,tag) => el(tag),
     getElementById: name => {
       if (!nodes.has(name)) nodes.set(name,el('div'));
       return nodes.get(name);
@@ -99,6 +102,8 @@ function testDiskCards() {
     assert.ok(content.includes(fragment),fragment);
   }
   assert.equal((content.match(/Geen SMART-fout/g)||[]).length,1);
+  assert.match(content,/CRC-fouten\s+Onbekend/);
+  assert.match(content,/Slechte sectoren\s+0/);
   ctx.storagePanel({storage_health:{...state, smart_mode:'single',smart_drives:[
     {device:'sdb',state:'failing',message:'SMART meldt een fout.',attributes:{199:2}}]}});
   assert.match(text(root),/CRC-fouten/);
@@ -110,5 +115,35 @@ function testDiskCards() {
   assert.ok(!text(root).includes('sdb'));
   ctx.storagePanel({storage_health:{devices:[],smart_drives:[{device:'sdb',state:'unavailable',message:'Schijf ontbreekt.'}]}});
   assert.match(text(root),/Schijf ontbreekt/);
+  const points = [0,1,2,3,4,5].map(i=>({measured_ts:1700000000+i*900, values:{188:i ? 40 : 39,199:0}}));
+  points[1].delta = {188:{delta:1}};
+  points[2].values = {199:0};
+  points[5].break_before = true;
+  const disk = {device:'sda',drive_id:'first',scope:'disk',baseline:{188:{value:39,measured_ts:1700000000}},
+    points, delta:{188:{delta:0}}};
+  const chart = {ts:1700005600,hours:6,metrics:{188:'Opdrachttime-outs',199:'CRC-fouten'},drives:[disk]};
+  ctx.drawTrends(chart,'188',{smart_drives:[{drive_id:'first'}]});
+  const graphs = document.getElementById('smartgraphs');
+  assert.match(text(graphs),/Beginstand 39/);
+  assert.match(text(graphs),/Nu 40 · \+1/);
+  assert.ok(!text(graphs).includes('historische reeks'));
+  const pathData = graphs.children[0].children[1].children.find(n=>n.tag==='svg').children.find(n=>n.tag==='path').d;
+  assert.equal((pathData.match(/M/g)||[]).length,3); // missing value and boot change
+  assert.ok(!pathData.includes('NaN'));
+  ctx.drawTrends(chart,'199',{smart_drives:[]});
+  assert.match(text(graphs),/historische reeks/);
+  assert.match(text(graphs),/CRC-fouten · 0/);
+  assert.match(text(graphs),/constant/);
+  ctx.drawTrends({...chart,drives:[]},'188',{});
+  assert.match(text(graphs),/Geen bewaarde SMART/);
+  assert.match(text(ctx.trendChart([points[0]],'188','Time-outs',0,1)),/Eén meting/);
+  assert.match(text(ctx.trendChart([points[2]],'188','Time-outs',0,1)),/niet beschikbaar/);
+  const current = {kind:'smart_increase',detail:'sda · CRC-fouten 1 → 2',ts:Date.now()/1000};
+  ctx.smartAlerts([current]);
+  const banner = document.getElementById('smartalerts');
+  assert.match(banner.textContent,/CRC-fouten 1 → 2/);
+  assert.equal(banner.hidden,false);
+  ctx.smartAlerts([{...current,ts:current.ts-90000}]);
+  assert.equal(banner.hidden,true);
 }
 testDiskCards();
