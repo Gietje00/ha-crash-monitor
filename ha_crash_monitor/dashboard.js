@@ -17,7 +17,90 @@ async function events(){const data=await api('api/events');const root=$('events'
 async function download(path,name,allowText){const status=$('exportstatus');try{const r=await fetch(path,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const blob=await r.blob();const url=URL.createObjectURL(blob);const a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);status.textContent='Rapport opgehaald. Controleer je downloads.';if(allowText){$('reporttext').value=await blob.text();$('reporttext').hidden=false;status.textContent+=' Je kunt de JSON hieronder ook kopiëren.'}}catch(e){status.textContent='Download mislukt: '+e.message}}
 function diagnostics(d){const s=d.sample||{}, net=$('connectivity');net.replaceChildren();for(const [name,v] of Object.entries(d.connectivity||{})){const state={reachable:'Bereikbaar',failure:'Fout',disabled:'Uitgeschakeld',invalid_url:'Ongeldige URL'}[v.state]||'Onbekend';net.append(el('p',name+': '+state+(v.http_status?' · HTTP '+v.http_status:'')+(v.cloudflare_code?' · Cloudflare '+v.cloudflare_code:'')+(v.ray_id?' · Ray '+v.ray_id:'')+(v.error?' · '+v.error:'')+(v.latency_ms!=null?' · '+v.latency_ms+' ms':'')+(v.ts?' · '+when(v.ts):'')));}const st=d.storage||{};$('storage').textContent='Database + WAL: '+gib(st.physical_bytes)+' / '+gib(st.max_bytes)+' · Actief: '+gib(st.used_bytes)+' · Vrij: '+gib(st.free_bytes)+' · Archiefuren: '+fmt(st.archive_hours);const hw=$('hardware');hw.replaceChildren();for(const [label,k,unit] of [['I/O-wacht','iowait_pct','%'],['Swap in','swap_in_kib_s',' KiB/s'],['Swap uit','swap_out_kib_s',' KiB/s'],['Geheugendruk','memory_psi_avg10','%'],['I/O-druk','io_psi_avg10','%'],['SSD lezen','disk_read_kib_s',' KiB/s'],['SSD schrijven','disk_write_kib_s',' KiB/s'],['Leeslatentie','disk_read_await_ms',' ms'],['Schrijflatentie','disk_write_await_ms',' ms'],['Schijf bezig','disk_busy_pct','%']])hw.append(el('p',label+': '+fmt(s[k],unit)));const res=$('resources');res.replaceChildren();const info=d.resources||{};if(info.ts)res.append(el('p','Laatste controle '+when(info.ts)+(info.limited?' · beperkte lijst':''),'muted'));for(const a of info.items||[])res.append(el('p',a.name+' · '+(a.unavailable?'Niet beschikbaar':fmt(a.memory_mib,' MiB')+' · '+fmt(a.cpu_pct,'% CPU'))));if(!res.children.length)res.append(el('p','Nog geen Supervisor-statistieken.','muted'));const c=$('containers');c.replaceChildren();for(const v of (s.containers||[]))c.append(el('p',v.container_id+' · '+fmt(v.rss_mib,' MiB RSS')+' · '+fmt(v.cpu_pct,'% CPU')+' · '+v.processes+' PID'));if(!c.children.length)c.append(el('p','Geen zichtbare containergroepen.','muted'));}
 $('archive').addEventListener('click',async()=>{const root=$('archiveview');try{const rows=await api('api/hourly');root.replaceChildren();if(!rows.length)root.append(el('p','Nog geen gearchiveerde uren.'));for(const r of rows.slice(-48).reverse()){const row=el('p',when(r.ts)+' · '+r.count+' metingen · RAM gem. '+fmt(r.ram_pct?.avg,'%')+' · CPU gem. '+fmt(r.cpu_pct?.avg,'%')+' ');const b=el('button','JSON.GZ');b.addEventListener('click',()=>download('api/archive/'+r.ts,'metingen-'+r.ts+'.json.gz',false));row.append(b);root.append(row)}}catch(e){root.textContent=e.message}});
-function advanced(d){const s=d.sample||{}, st=d.storage_health||{}, root=$('usbstatus');root.replaceChildren();root.append(el('p','Zichtbaarheid opslag: '+(st.state||'onbekend')+' · hostjournal: '+(d.journal_ok===true?'leesbaar':'onbekend/niet leesbaar')));for(const v of st.devices||[])root.append(el('p',[v.device,v.model,v.transport,v.product,v.port,v.speed_mbps?v.speed_mbps+' Mb/s':null,v.driver,v.read_only?'alleen-lezen':null].filter(Boolean).join(' · ')));const smart=st.smart||{};root.append(el('p','SMART: '+(smart.state||'onbekend')+(smart.device?' · '+smart.device:'')+(smart.ts?' · '+when(smart.ts):'')));if(smart.attributes)root.append(el('p','SMART attributen (ruwe waarden): '+JSON.stringify(smart.attributes)));if(smart.media_errors!=null)root.append(el('p','NVMe mediafouten: '+smart.media_errors));root.append(el('p','/data alleen-lezen: '+(st.data_read_only==null?'onbekend':st.data_read_only?'ja':'nee')));const mem=$('advancedmem');mem.replaceChildren();for(const line of ['OOM-teller (hostboot): '+fmt(s.oom_kill),'Meetinterval: '+fmt(d.effective_interval,' s'),'Noodbeveiliging: '+d.guard,'Externe heartbeat: '+(d.external?.heartbeat||'onbekend'),'Externe foutregistratie: '+(d.external?.events||'onbekend')+' · wachtrij '+fmt(d.external?.queued)+' · vervallen '+fmt(d.external?.dropped)])mem.append(el('p',line));const growth=$('growth');growth.replaceChildren();if(!s.host_pid_visible){growth.append(el('p','Hostprocessen niet zichtbaar.'));return}for(const p of [...new Map([...(s.ffmpeg||[]),...(s.top||[])].map(p=>[p.pid,p])).values()])growth.append(el('p',p.label+' · PID '+p.pid+' · piek '+fmt(p.peak_mib,' MiB')+' · swap '+fmt(p.swap_mib,' MiB')+' · groei '+fmt(p.growth_window_mib,' MiB')+' / '+fmt(p.growth_window_s,' s')+' · leeftijd '+fmt(p.age_s,' s')+' · ouder '+(p.parent_name||'—')));}
+const smartStatus = {
+  ok:'Geen SMART-fout', failing:'SMART-fout', warning:'Waarschuwing', partial:'Deels uitgelezen',
+  stale:'Verouderde meting', unavailable:'Geen SMART-uitslag', pending:'Controle loopt',
+  invalid_device:'Ongeldige instelling', disabled:'Uitgeschakeld'
+};
+const counterNames = {
+  5:'Vervangen sectoren', 187:'Onherstelbare fouten', 188:'Opdrachttime-outs',
+  197:'Onstabiele sectoren', 198:'Onleesbare sectoren', 199:'CRC-fouten'
+};
+
+function driveCard(item, reading) {
+  const state = reading?.state;
+  const card = el('article',undefined,'drive');
+  const top = el('div',undefined,'drive-head');
+  const bus = {usb:'USB',sata:'SATA',nvme:'NVMe',mmc:'MMC'}[item.transport];
+  const size = item.size_bytes ? fmt(item.size_bytes / 1e9,' GB') : null;
+  top.append(el('strong',[item.device,bus,size].filter(Boolean).join(' · ')));
+  if (state) top.append(el('span',smartStatus[state] || 'Onbekend','drive-status '+state));
+  card.append(top);
+  const model = item.model === 'Generic' && item.product ? item.product : item.model;
+  const info = [model,item.port ? 'poort '+item.port : null,
+    item.speed_mbps ? fmt(item.speed_mbps,' Mb/s') : null,item.driver,item.read_only ? 'alleen-lezen' : null];
+  if (info.some(Boolean)) card.append(el('p',info.filter(Boolean).join(' · '),'muted'));
+  if (!reading) return card;
+  const values = [['Temperatuur',reading.temperature_c,' °C'],
+    ['Slijtage',reading.percentage_used,'%'],['Mediafouten',reading.media_errors,''],
+    ['Slechte sectoren',reading.bad_sectors,''],['Onveilige stops',reading.unsafe_shutdowns,''],
+    ['Bedrijfsuren',reading.power_on_hours,''],['Foutenlog',reading.error_log_entries,''],
+    ['Kritieke signalen',reading.critical_warnings,''],['Attributen onder grens',reading.attributes_failing,'']];
+  for (const [id,value] of Object.entries(reading.attributes || {})) {
+    if (counterNames[id]) values.push([counterNames[id],value,'']);
+  }
+  if (state !== 'ok') card.append(el('p',reading.message || 'Geen bruikbare SMART-meting.'));
+  const stats = el('dl',undefined,'drive-stats');
+  for (const [label,value,unit] of values) {
+    if (value == null) continue;
+    const field = el('div');
+    field.append(el('dt',label),el('dd',fmt(value,unit)));
+    stats.append(field);
+  }
+  if (stats.children.length) card.append(stats);
+  if (reading.percentage_used != null) card.append(el('p','Slijtage is de geschatte verbruikte levensduur.','muted'));
+  const stamp = reading.measured_ts ? 'Meting '+when(reading.measured_ts) : reading.ts ? 'Controle '+when(reading.ts) : '';
+  if (stamp) card.append(el('p',[stamp,reading.method].filter(Boolean).join(' · '),'muted'));
+  if (reading.update_message) card.append(el('p',reading.update_message,'muted'));
+  if (reading.attributes_error) card.append(el('p','Extra SMART-tellers ontbreken. '+(reading.attributes_message || ''),'muted'));
+  if (reading.attempts?.length > 1) {
+    for (const step of reading.attempts) {
+      if (step.method !== reading.method) card.append(el('p',step.method+' · '+step.message,'muted'));
+    }
+  }
+  return card;
+}
+
+function storagePanel(d) {
+  const st = d.storage_health || {}, root = $('usbstatus');
+  root.replaceChildren();
+  const drives = st.devices || [];
+  const readings = st.smart_drives || (st.smart?.device ? [st.smart] : []);
+  const heading = el('div',undefined,'drive-head');
+  heading.append(el('h3','Schijven en SMART'));
+  if (st.smart_mode && st.smart_mode !== 'off') heading.append(el('span','Controle elke 15 minuten','muted'));
+  root.append(heading);
+  const cards = el('div',undefined,'drive-grid');
+  for (const item of drives) cards.append(driveCard(item,readings.find(r=>r.device === item.device)));
+  for (const row of readings) {
+    if (!drives.some(item=>item.device === row.device)) cards.append(driveCard({device:row.device},row));
+  }
+  root.append(cards);
+  if (!readings.length) root.append(el('p',st.smart?.message || 'Nog geen SMART-meting.','muted'));
+  if (st.smart_mode === 'single' && drives.length > 1 && readings.length) {
+    root.append(el('p','Eén schijf geselecteerd. Vul auto in bij smart_device om alle ondersteunde schijven te volgen.','muted'));
+  }
+  if (st.smart_omitted) root.append(el('p',fmt(st.smart_omitted)+' schijven buiten de SMART-limiet.','muted'));
+  const visibility = st.state === 'ok' ? 'Schijven zichtbaar' : 'Schijfoverzicht ontbreekt';
+  const journal = d.journal_ok === true ? 'Hostjournal leesbaar' : 'Hostjournal niet bevestigd';
+  const data = st.data_read_only == null ? 'Schrijfstatus /data onbekend' : st.data_read_only ? '/data alleen-lezen' : '/data schrijfbaar';
+  root.append(el('p',[visibility,journal,data].join(' · '),'muted'));
+}
+
+function advanced(d) {
+  const s = d.sample || {};
+  storagePanel(d);
+  const mem=$('advancedmem');mem.replaceChildren();for(const line of ['OOM-teller (hostboot): '+fmt(s.oom_kill),'Meetinterval: '+fmt(d.effective_interval,' s'),'Noodbeveiliging: '+d.guard,'Externe heartbeat: '+(d.external?.heartbeat||'onbekend'),'Externe foutregistratie: '+(d.external?.events||'onbekend')+' · wachtrij '+fmt(d.external?.queued)+' · vervallen '+fmt(d.external?.dropped)])mem.append(el('p',line));const growth=$('growth');growth.replaceChildren();if(!s.host_pid_visible){growth.append(el('p','Hostprocessen niet zichtbaar.'));return}for(const p of [...new Map([...(s.ffmpeg||[]),...(s.top||[])].map(p=>[p.pid,p])).values()])growth.append(el('p',p.label+' · PID '+p.pid+' · piek '+fmt(p.peak_mib,' MiB')+' · swap '+fmt(p.swap_mib,' MiB')+' · groei '+fmt(p.growth_window_mib,' MiB')+' / '+fmt(p.growth_window_s,' s')+' · leeftijd '+fmt(p.age_s,' s')+' · ouder '+(p.parent_name||'—')));}
 for(const [id,other,view,hide] of [['usbtab','memtab','usbview','memview'],['memtab','usbtab','memview','usbview']])$(id).addEventListener('click',()=>{$(view).hidden=false;$(hide).hidden=true;$(id).setAttribute('aria-pressed','true');$(other).setAttribute('aria-pressed','false')});
 async function storageEvents(){const data=await api('api/storage-events');const usb=$('usbevents'), counts=$('usbcounts');usb.replaceChildren();counts.replaceChildren();for(const key of ['usb_reset','usb_disconnect','usb_timeout','uas_error','disk_error','filesystem_error','disk_readonly','disk_latency','smart_failure','usb_speed_drop'])counts.append(el('p',(kinds[key]||key)+': '+(data.counts[key]||0)+' geregistreerd'));for(const e of data.events.slice(0,30)){const p=el('p',when(e.ts)+' · '+(kinds[e.kind]||e.kind)+' · '+e.detail+' ');const b=el('button','Rapport JSON');b.addEventListener('click',()=>download('api/report/'+e.id,'crashrapport-'+e.id+'.json',true));p.append(b);usb.append(p)}if(!usb.children.length)usb.append(el('p','Geen opgeslagen USB-/opslagmeldingen. Dit is geen bewijs dat er geen fouten waren.','muted'));}
 async function refresh(){if(busy)return;busy=true;try{const d=await api('api/status');refreshEvery=d.interval*1000;diagnostics(d);advanced(d);const s=d.sample;$('status').textContent=d.stale?'Meting ontbreekt of verouderd':'Laatste meting '+when(s.ts);const warnings=[];if(d.stale)warnings.push('Geen recente metingen. Controleer het add-onlog.');if(s&&!s.host_pid_visible)warnings.push('Hostprocessen niet zichtbaar. Zet uitsluitend bij deze add-on de beveiligde modus uit en herstart de add-on.');if(d.journal_ok!==true)warnings.push('Hostjournal nog niet beschikbaar of niet leesbaar. Kernelcrashes kunnen ontbreken.');for(const [key,value] of Object.entries(d.errors))warnings.push(key+': '+value);$('notice').hidden=!warnings.length;$('notice').textContent=warnings.join('\n');if(s){metrics(s);rows('fftable',s.ffmpeg,s.host_pid_visible);rows('processes',s.top,s.host_pid_visible);$('ffsummary').textContent=s.host_pid_visible?`${s.ffmpeg_count} processen · totaal ${fmt(s.ffmpeg_rss_mib,' MiB RSS')}`:'Hostprocessen niet zichtbaar';$('processsummary').textContent=`${s.process_count} zichtbare PID's · ${s.unread_processes} niet gelezen of inmiddels gestopt`;}$('footer').textContent=`Meetinterval ${d.interval}s · Historie maximaal ${d.retention_days} dagen; ouder wordt gearchiveerd · Automatisch ingrijpen: ${d.guard}`;if(Date.now()-latestGraph>30000)await history();await events();await storageEvents()}catch(e){$('status').textContent='Dashboardverbinding onderbroken';$('notice').hidden=false;$('notice').textContent='Geen actuele gegevens: '+e.message}finally{busy=false;setTimeout(refresh,refreshEvery)}}

@@ -1,6 +1,28 @@
-# HA Crash Monitor · 0.4.0
+# HA Crash Monitor · 0.4.1
 
 De monitor verzamelt op Home Assistant OS (amd64 en arm64) metingen en logboeken, ook als Core niet bereikbaar is. Je opent het dashboard via Home Assistant Ingress. Bij een blokkade van de hele host stopt ook de monitor.
+
+## Je schijven volgen
+
+Open **Uitgebreide diagnostiek → USB & opslag**. Bij iedere schijf zie je het apparaat, de aansluiting en de beschikbare metingen. Bij USB staan ook de poort, verbindingssnelheid en driver als de host die doorgeeft. De interface toont de tijd van de bron bij een meting en de tijd van de controle bij een mislukte poging.
+
+In het veld `smart_device` vul je alleen de gewenste waarde in.
+
+| Waarde | Wat de monitor doet |
+| --- | --- |
+| `auto` | Zoekt bij het opstarten en bij wijzigingen automatisch naar interne en externe schijven. Controleert maximaal acht hele sd- en NVMe-schijven. Dit is de standaard voor nieuwe installaties. |
+| `/dev/sdb` | Controleert alleen deze schijf. Een bewaarde keuze blijft geldig. Linux kan namen bij een herstart opnieuw toewijzen. Controleer het model, de grootte en de USB-poort. |
+| `off` of leeg | Schakelt SMART uit. De inventarisatie van schijven, I/O en USB-meldingen blijft werken. |
+
+Kies **Opslaan** en herstart de app als je een instelling hebt gewijzigd. Gebruik voor alle schijven `auto`. Een partitie zoals `/dev/sdb1` is ongeldig. Vul in de grafische configuratie alleen de waarde in, zonder de naam van het veld.
+
+De eerste controle start automatisch. Daarna volgt per schijf ongeveer elke 15 minuten een nieuwe controle in een eigen achtergrondtaak. Een herkende vervanging krijgt een nieuwe controle. Het dashboard en de download gebruiken bewaarde uitkomsten. De monitor doet geen zelftests, schakelt SMART op de schijf niet in en gebruikt geen opdrachten om instellingen op de schijf te wijzigen.
+
+- Een actuele SMART-uitslag zonder fout sluit problemen met USB, de voeding of het systeem niet uit.
+- **Geen SMART-uitslag** kan onder meer komen door ontbrekende toestemming, een slapende schijf of een USB-adapter die SMART niet doorgeeft. De tekst bij de schijf geeft aan wat de monitor kon vaststellen. Een ontbrekende uitslag telt niet als schijffout.
+- **Deels uitgelezen** betekent dat de bron enkele waarden kon leveren, zonder volledig oordeel. **Verouderde meting** betekent dat de gegevens niet meer actueel zijn.
+- **SMART-fout** betekent dat de schijf zelf een fout aangeeft. Controleer je externe back-up. De monitor registreert de fout per schijf. Een waarschuwing kan ook wijzen op versleten flashgeheugen of slechte sectoren.
+- Slijtage is het geschatte percentage van de verbruikte levensduur. De waarde kan op NVMe boven 100% uitkomen. Ontbrekende waarden blijven onbekend. ATA-tellers worden alleen geïnterpreteerd als de bron het attribuut herkent.
 
 ## Na een storing
 
@@ -21,6 +43,7 @@ Het dashboard blijft de losse CSV, gebeurtenisrapporten en het uurarchief aanbie
 | `metingen-24h.csv` en `grafiek-24h.json` | Individuele metingen en piekwaarden per tijdvak |
 | `processen-netwerk.jsonl` | Eén momentopname per vijf minuten plus de laatste meting voor de onderzochte onderbrekingen van die dag. Onder meer processen, containers, FFmpeg, add-ons en lokale en externe verbindingen |
 | `systeem.json` en `usb-opslag.json` | Laatste status, zichtbaarheidsproblemen, USB-apparaten, schijven, beschikbare SMART-waarden en opslagmeldingen |
+| `smart.json` | Actuele status, geselecteerde modus, meettijd, uitleesmethode, meldingen per poging en de controles van de afgelopen 24 uur met maximaal 1.024 records |
 | `gebeurtenissen.json` en `rapporten/` | Gebeurtenissenoverzicht, de laatste zes herstart- of onderbrekingsrapporten en detailrapporten van de afgelopen 24 uur |
 
 ## Hoe je de analyse leest
@@ -39,9 +62,17 @@ Elke sessie heeft per bron ruimte voor de laatste 1.500 regels of 512 KiB, afhan
 
 Eén export tegelijk houdt het geheugengebruik beperkt. Detailrapporten hebben samen een leesbudget van 80 MiB uitgepakt en een tijdsbudget van 22 seconden, met maximaal 12 MiB per rapport. Herstarts krijgen voorrang. Het overzicht blijft beschikbaar als een detailrapport te groot, beschadigd of overgeslagen is. De ZIP staat uitsluitend tijdens de download in het geheugen.
 
-## Bijwerken vanaf 0.3.0
+## Bijwerken naar 0.4.1
 
-Werk de bestaande app bij via Home Assistant. Slug, database, historie, opties en de instelling voor automatische updates blijven behouden. Verwijder de app niet. Maak vooraf een back-up en bewaar die ook buiten de host. Er komen geen nieuwe rechten of automatische herstelacties bij. Bij de eerste start haalt de monitor alleen logs terug die de host nog heeft.
+Werk de bestaande app bij via Home Assistant. Maak vooraf een back-up en bewaar die buiten de host. Laat de app geïnstalleerd. De slug, bestaande opties, historie in `/data/monitor.sqlite3` en de instelling voor automatische updates blijven behouden. De monitor voegt een aparte tabel voor SMART-controles toe. Eerder ontbrekende metingen kunnen niet worden teruggehaald.
+
+### Toegang tot de schijfdienst
+
+Versie 0.4.1 vraagt `host_dbus` aan. Dit geeft de app toegang tot de systeembus van de host, ook als het SMART-veld leeg is. De socketmap wordt alleen-lezen gekoppeld. De bus kan technisch ook beheeropdrachten doorgeven. De monitor gebruikt uitsluitend de UDisks2-dienst om het geselecteerde apparaat op te zoeken en SMART-informatie op te vragen of te verversen. Voor ATA vraagt hij daarbij om slapende schijven met rust te laten.
+
+Als de dienst geen bruikbare SMART-informatie biedt, kan `smartctl` bij bestaande apparaattoegang de schijf uitlezen. Voor USB-SATA is er naast SAT een tweede poging met SAT-12 wanneer de adapter een incompatibel commando meldt. Na een melding over slaapstand, een time-out of een SMART-fout stopt de controle. De monitor vraagt geen volledige hardwaretoegang, losse schrijfrechten op schijven, Docker-socket of extra Linux-capabilities aan. Sommige systeemschijven en USB-adapters geven via geen van deze methoden SMART door.
+
+De SMART-export bevat alleen vooraf geselecteerde velden. De app slaat voor deze metingen geen serienummers, D-Bus-objectpaden of ruwe programma-uitvoer op. Controleer de overige logbestanden voor je de ZIP deelt.
 
 ## Direct installeren
 
@@ -50,6 +81,7 @@ Werk de bestaande app bij via Home Assistant. Slug, database, historie, opties e
 Klik op de blauwe tegel, bevestig het toevoegen van de repository en kies daarna **Installeren** bij HA Crash Monitor in de app-/add-onwinkel.
 
 ## Installatie
+
 1. Voeg de publieke GitHub-repository toe in Instellingen → Apps (of Add-ons) → App-/add-onwinkel → ⋮ → Repositories.
 2. Installeer HA Crash Monitor. Er wordt lokaal een containerimage gebouwd; doe dit bij voorkeur als er voldoende geheugen beschikbaar is. Er is geen vooraf gebouwd image in versie 0.1.0.
 3. Schakel **alleen voor deze app** de beveiligde modus uit (Protection mode). Dit is nodig voor `host_pid: true`. Laat deze aan als je de extra toegang niet accepteert; het dashboard zal melden dat de hostprocessen niet zichtbaar zijn. Er zijn geen Docker-socket, full_access, externe poorten of herstelacties ingesteld. De bestaande Supervisor-rechten staan hieronder beschreven.
@@ -57,20 +89,23 @@ Klik op de blauwe tegel, bevestig het toevoegen van de repository en kies daarna
 5. Open na installatie de Web UI en test de volledige ZIP-download. Controleer in het manifest welke logbronnen beschikbaar zijn.
 
 ## Instellingen
+
 - `interval_seconds`: 5–60, standaard 10. RAM, swap, CPU, vrije schijfruimte, thermische zones en processen.
 - `retention_days`: 1–14, standaard 7. Opschoning en archivering elk uur. SQLite hergebruikt vrijgemaakte pagina's, het bestand krimpt niet automatisch.
 - `ffmpeg_warning_mib`: standaard 512. Som van zichtbare FFmpeg-RSS, niet uniek toegewezen RAM.
 - `memory_warning_percent`: standaard 90. Berekening op basis van MemAvailable. Waarschuwingen komen in het dashboard en worden pas opnieuw getriggerd nadat de waarde onder 85% van de ingestelde grens is geweest. Geen pushmeldingen.
 
 ## Metingen en crashrapporten
+
 - Top 12 processen op RSS; FFmpeg apart (maximaal 16 individuele regels, totaal voor alle zichtbare FFmpeg-processen). CPU per proces: 100% = één volledige CPU-kern. RSS kan gedeelde pagina's dubbel tellen. Namen van bekende diensten zijn lokale heuristieken; commandoregels worden nooit geëxporteerd. De container-ID wordt alleen getoond als deze uit `/proc/<pid>/cgroup` afleidbaar is. Dit is geen exacte koppeling aan een camera of integratie.
 - Hostjournal wordt iedere 30 seconden bevraagd; eerste keer tot zeven dagen terug, maximaal 2.000 relevante regels per journald-directory per scan. Kernelmeldingen over OOM, vastlopende taken, opslag en temperatuur worden als gebeurtenissen opgeslagen. Oude journalrecords kunnen geen eerdere meetgegevens terughalen. De zichtbaarheid is afhankelijk van de host en logretentie.
 - Bij een waarschuwing of crashindicatie wordt een gecomprimeerd rapport vastgelegd met maximaal 30 minuten voorafgaande metingen (maximaal 400 samples). Een gewijzigde boot-ID wordt als herstart geregistreerd; een niet-afgesloten monitor bij dezelfde boot als onderbreking. Een geplande of handmatige herstart is niet automatisch een crash. Bij een herstart eindigt het meetvenster bij de laatste beschikbare meting, niet noodzakelijk het precieze moment van de crash.
 - Maximaal 1000 gebeurtenissen met hun bijbehorende rapporten (150 zichtbaar in het dashboard). Data staat in `/data/monitor.sqlite3`, blijft behouden bij normale updates en herstarts. Maak ook een app-back-up. Verwijderen van de app inclusief data wist de historie. Bij een harde stroomonderbreking kan de laatste meting ontbreken.
-- Temperatuur is de hoogste zichtbare Linux thermal zone (geen garantie dat dit de CPU is). Schijf is het bestandssysteem van `/data`. Geen SMART-meting.
+- Temperatuur is de hoogste zichtbare Linux thermal zone (geen garantie dat dit de CPU is). Schijf toont het gebruik van `/data`. SMART staat apart onder **USB & opslag**.
 - Er zijn geen automatische herstarts of wijzigingen aan andere integraties. De bestaande optionele FFmpeg-beveiliging staat standaard uit. Het dashboard bevat uitsluitend GET-routes en is alleen bereikbaar via het Supervisor Ingress-IP. De app vereist wel host-PID-toegang voor procesdiagnostiek; dat vergroot de impact van een eventuele kwetsbaarheid.
 
 ## Test na installatie
+
 - Controleer na twee meetintervallen of CPU en FFmpeg-metingen zichtbaar zijn en de melding over host-PID ontbreekt.
 - Controleer of een normaal actieve camera een FFmpeg-proces toont als zij FFmpeg gebruikt. Geen FFmpeg is ook mogelijk.
 - Stop de app netjes en start opnieuw. Controleer of bestaande historie blijft staan. Forceer geen crash en maak geen kunstmatig RAM-tekort op de productiehost.

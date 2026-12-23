@@ -9,18 +9,34 @@ import zlib
 
 import analysis
 import logbook
+import smart
 
 MIB = 1024 * 1024
 REPORT_LIMIT = 12 * MIB
 REPORT_BUDGET = 80 * MIB
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 
 def encode(value):
     return json.dumps(logbook.safe(value), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
-def summary(result, snapshots, issues):
+def smart_text(row):
+    reason = row.get("reason", row.get("state"))
+    fields = [row.get("device", "SMART"), smart.MESSAGES.get(reason, "Geen SMART-uitslag beschikbaar.")]
+    if row.get("measured_ts"):
+        fields.append("gemeten " + analysis.local(row["measured_ts"]))
+    elif row.get("ts"):
+        fields.append("controle " + analysis.local(row["ts"]))
+    for key, label, unit in (("temperature_c", "temperatuur", " °C"),
+                             ("percentage_used", "geschat verbruikte levensduur", "%"),
+                             ("bad_sectors", "slechte sectoren", ""), ("media_errors", "mediafouten", "")):
+        if row.get(key) is not None:
+            fields.append(f"{label} {row[key]}{unit}")
+    return logbook.clean_line(" · ".join(fields))
+
+
+def summary(result, snapshots, issues, health):
     lines = [
         f"HA Crash Monitor {VERSION}  |  {analysis.local(result['ts'])}",
         "Tijden in Europe/Amsterdam. Meetbestanden gebruiken Unix-tijd in seconden.",
@@ -32,6 +48,11 @@ def summary(result, snapshots, issues):
     if result["active_since"]:
         lines.append("Laatste meting verouderd: " + analysis.local(result["active_since"]))
     lines.extend(["", *result["patterns"]])
+    lines.extend(["", "SMART BIJ EXPORT", "Zie smart.json voor de uitleesmethoden en controles van de laatste 24 uur."])
+    for row in health.get("smart_drives") or [health.get("smart", {})]:
+        lines.append(smart_text(row))
+    if health.get("smart_omitted"):
+        lines.append(f"{health['smart_omitted']} schijven vallen buiten het maximum van {smart.MAX_DRIVES}.")
     for item in result["incidents"]:
         position = next((s["offset"] for s in snapshots["sessions"]
                          if s["boot"] and s["boot"] == logbook.boot_id(item["boot_before"])), None)
@@ -42,6 +63,8 @@ def summary(result, snapshots, issues):
                       f"Vooraf: {item['count']} metingen vanaf {analysis.local(item['window_start'])}"])
         if position is not None:
             lines.append(f"Logmap vooraf   logs/sessie-{-position}/ (indien beschikbaar)")
+        for row in item["smart_before"]:
+            lines.append("SMART vóór onderbreking · " + smart_text(row))
         for field, name, unit in (("ram_pct", "RAM", "%"), ("cpu_pct", "CPU", "%"),
                                   ("temperature_c", "Temperatuur", " °C"), ("memory_psi_avg10", "Geheugendruk", "%"),
                                   ("iowait_pct", "I/O-wachttijd", "%"), ("disk_busy_pct", "Schijfbelasting", "%"),
@@ -171,6 +194,7 @@ class Reports:
         result = self.analyze(now, fresh=True)
         snapshots = m.book.snapshot()
         current = m.status()
+        health = current["storage_health"]
         events = event_index(m.store, now)
         timestamp = datetime.fromtimestamp(now, analysis.ZONE)
         filename = timestamp.strftime("HA-Crash-Diagnose-%Y-%m-%d-%H%M.zip")
@@ -183,6 +207,18 @@ class Reports:
             archive.writestr("gebeurtenissen.json", encode(events))
             archive.writestr("usb-opslag.json", encode({"hardware": current["storage_health"],
                                                        **m.store.storage_events()}))
+            try:
+                history = m.store.smart_history(since, now)
+            except (ValueError, RecursionError):
+                history = []
+                issues.append("De SMART-historie kon niet volledig worden gelezen.")
+            archive.writestr("smart.json", encode({
+                "ts": now, "mode": health["smart_mode"], "interval_s": smart.INTERVAL,
+                "primary": health["smart"], "drives": health["smart_drives"],
+                "omitted": health["smart_omitted"], "history_since": since, "history": history,
+                "note": "ts is het tijdstip van de controle. measured_ts is de meettijd van de bron. "
+                        "Ontbrekende gegevens en een niet-bereikbare schijf geven geen gezondheidsoordeel.",
+            }))
             archive.writestr("metingen-24h.csv", m.store.csv_export(since, now))
             archive.writestr("grafiek-24h.json", encode(m.store.graph(since, now)))
             add_timeline(archive, m.store, since, now, result["incidents"])
@@ -194,10 +230,11 @@ class Reports:
                 issues.append("Nog geen opgeslagen metingen.")
             if not current["journal_ok"]:
                 issues.append("Kernelcontrole via het lokale journal nog niet bevestigd.")
-            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues))
+            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues, health))
             archive.writestr("manifest.json", encode({
                 "version": VERSION, "ts": now, "local": analysis.local(now),
                 "logs": snapshots, "lines_per_source": logbook.TAIL_LINES,
+                "smart_records": len(history), "smart_omitted": health["smart_omitted"],
                 "bytes_per_source": logbook.TAIL_BYTES, "metrics_since": since,
                 "events": len(events), "report_scope": "Laatste zes herstarts/onderbrekingen en gebeurtenissen van 24 uur",
                 "omitted_reports": missing, "notes": issues, "files": archive.namelist(),

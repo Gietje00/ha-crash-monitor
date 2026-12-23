@@ -5,9 +5,7 @@ import os
 from pathlib import Path
 import re
 import signal
-import stat
-import subprocess
-import time
+import smart
 import urllib.request
 from urllib.parse import urlsplit
 from collections import deque
@@ -63,9 +61,7 @@ class Growth:
 class Storage:
     def __init__(self,sys=Path('/sys'),dev=Path('/dev'),proc=Path('/proc'),smart_device=''):
         self.sys,self.dev,self.proc=Path(sys),Path(dev),Path(proc)
-        self.smart_device=smart_device or ''
-        self.last_smart=-3600
-        self.smart={'state':'pending' if self.smart_device else 'disabled'}
+        self.probe = smart.Probe(smart_device, self.dev)
     def inventory(self):
         root=self.sys/'class/block'; devices=[]
         for p in sorted(root.glob('*'))[:128]:
@@ -82,32 +78,27 @@ class Storage:
                     if x.parent==usb and (x/'driver').exists():
                         item['driver']=(x/'driver').resolve().name
                         break
+            elif p.name.startswith('nvme'):
+                item['transport'] = 'nvme'
+            elif p.name.startswith('mmcblk'):
+                item['transport'] = 'mmc'
+            elif any(re.fullmatch(r'ata[0-9]+', part) for part in physical.parts):
+                item['transport'] = 'sata'
+            for key, path, factor in [('size_bytes', 'size', 512), ('diskseq', 'diskseq', 1)]:
+                raw = read(p/path)
+                if raw.isdigit() and len(raw) < 21:
+                    item[key] = int(raw) * factor
+            rotating = read(p/'queue/rotational')
+            if rotating in ('0', '1'):
+                item['rotational'] = rotating == '1'
             devices.append(item)
         mounts=read(self.proc/'self/mountinfo')
         return {'state':'ok' if root.is_dir() and devices else 'unavailable','devices':devices,
                 'data_read_only':next(('ro' in l.split()[5].split(',') for l in mounts.splitlines() if len(l.split())>5 and l.split()[4]=='/data'),None)}
-    def smart_once(self,mono):
-        if not self.smart_device or mono-self.last_smart<900: return self.smart
-        self.last_smart=mono
-        name=self.smart_device.removeprefix('/dev/')
-        if not re.fullmatch(r'sd[a-z]+|nvme\d+n\d+|mmcblk\d+',name):
-            self.smart={'state':'invalid_device'}; return self.smart
-        try:
-            path=self.dev/name
-            if not stat.S_ISBLK(path.stat().st_mode): raise OSError()
-            args=['smartctl','-j','-H','-A','-n','standby']
-            if any(d['device']==name and d['transport']=='usb' for d in self.inventory()['devices']): args+=['-d','sat']
-            r=subprocess.run(args+[str(path)],capture_output=True,timeout=8,check=False)
-            raw=json.loads(r.stdout); passed=raw.get('smart_status',{}).get('passed')
-            self.smart={'state':'ok' if passed is True else 'failing' if passed is False else 'unavailable',
-                        'device':name,'ts':int(time.time()),'exit_status':r.returncode}
-            if passed is not None:
-                self.smart['temperature_c']=raw.get('temperature',{}).get('current')
-                nv=raw.get('nvme_smart_health_information_log',{})
-                self.smart.update(media_errors=nv.get('media_errors'),percentage_used=nv.get('percentage_used'))
-                self.smart['attributes']={str(a['id']):a.get('raw',{}).get('value') for a in raw.get('ata_smart_attributes',{}).get('table',[]) if a.get('id') in (5,187,188,197,198,199)}
-        except (OSError,ValueError,subprocess.TimeoutExpired): self.smart={'state':'unavailable','device':name,'ts':int(time.time())}
-        return self.smart
+    def smart_once(self, mono):
+        devices = self.inventory()['devices']
+        self.probe.refresh(devices, mono)
+        return self.probe.snapshot(devices, mono)['smart']
 
 def storage_changes(old,new):
     if not old or old.get('state')!='ok' or new.get('state')!='ok': return []

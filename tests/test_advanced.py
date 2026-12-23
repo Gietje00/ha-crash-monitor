@@ -35,7 +35,7 @@ class AdvancedTests(unittest.TestCase):
         self.assertEqual(a.storage_changes(old,{'state':'unavailable'}),[])
     def test_smart_unavailable(self):
         with tempfile.TemporaryDirectory() as t:
-            s=a.Storage(dev=t,smart_device='/dev/sdb')
+            s=a.Storage(sys=t,dev=t,proc=t,smart_device='/dev/sdb')
             self.assertEqual(s.smart_once(0)['state'],'unavailable')
         self.assertEqual(a.Storage(smart_device='../bad').smart_once(0)['state'],'invalid_device')
     def test_guard_default_and_confirm(self):

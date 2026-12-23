@@ -69,3 +69,46 @@ async function test(){
   assert.equal(downloads.length,1);
 }
 test().catch(error=>{console.error(error);process.exitCode=1;});
+
+
+// The main dashboard can render real storage cards without fetching hardware.
+function testDiskCards() {
+  const nodes = new Map();
+  const document = {
+    createElement: tag => el(tag),
+    getElementById: name => {
+      if (!nodes.has(name)) nodes.set(name,el('div'));
+      return nodes.get(name);
+    }
+  };
+  const ctx = {document,fetch:()=>new Promise(()=>{}),setTimeout:()=>{}};
+  const source = fs.readFileSync(path.join(__dirname,'../ha_crash_monitor/dashboard.js'),'utf8');
+  vm.runInNewContext(source,ctx);
+  const text = node => [String(node.textContent),...node.children.map(text)].join(' ');
+  const device = {device:'sdb',model:'Generic',transport:'usb',port:'6-2',product:'USB-SATA',speed_mbps:5000};
+  const state = {state:'ok',devices:[{device:'sda',model:'Disk A',transport:'sata'},device],
+    smart_mode:'auto',data_read_only:false,smart_drives:[
+      {device:'sda',state:'ok',temperature_c:34,percentage_used:0,bad_sectors:0,measured_ts:1700000000},
+      {device:'sdb',state:'unavailable',message:'Toegang geweigerd.',method:'smartctl sat',
+       attempts:[{method:'UDisks2',message:'Geen SMART-interface.'},{method:'smartctl sat',message:'Toegang geweigerd.'}]}]};
+  ctx.storagePanel({storage_health:state,journal_ok:true});
+  const root = nodes.get('usbstatus');
+  const content = text(root);
+  for (const fragment of ['sda · SATA','sdb · USB','USB-SATA','34 °C','Slijtage','0%', 'Toegang geweigerd.',
+                          'UDisks2','Geen SMART-interface.','Geen SMART-uitslag','Hostjournal leesbaar']) {
+    assert.ok(content.includes(fragment),fragment);
+  }
+  assert.equal((content.match(/Geen SMART-fout/g)||[]).length,1);
+  ctx.storagePanel({storage_health:{...state, smart_mode:'single',smart_drives:[
+    {device:'sdb',state:'failing',message:'SMART meldt een fout.',attributes:{199:2}}]}});
+  assert.match(text(root),/CRC-fouten/);
+  assert.match(text(root),/SMART meldt een fout/);
+  assert.match(text(root),/Vul auto in/);
+  assert.ok(!text(root).includes('34 °C'));
+  ctx.storagePanel({storage_health:{devices:[],smart:{message:'SMART is uitgeschakeld.'}}});
+  assert.match(text(root),/SMART is uitgeschakeld/);
+  assert.ok(!text(root).includes('sdb'));
+  ctx.storagePanel({storage_health:{devices:[],smart_drives:[{device:'sdb',state:'unavailable',message:'Schijf ontbreekt.'}]}});
+  assert.match(text(root),/Schijf ontbreekt/);
+}
+testDiskCards();

@@ -1,3 +1,12 @@
+# 0.4.1
+
+- Gebruik `auto` in het veld `smart_device` voor interne en externe schijven. Een bestaand schijfpad blijft één schijf volgen. Gebruik `off` om SMART uit te schakelen.
+- Lees SMART via UDisks2 en waar mogelijk via smartctl met veilige USB-SATA-terugval. De app vraagt hiervoor toegang tot de systeembus via `host_dbus`.
+- Bekijk per schijf de beschikbare temperatuur, slijtage, fouttellers, meettijd en Nederlandse uitleg bij ontbrekende gegevens.
+- Controleer bij het opstarten en elke 15 minuten. De gewone metingen gaan onafhankelijk verder.
+- Bekijk de laatste 24 uur aan SMART-controles in `smart.json` in de bestaande ZIP en de laatste bekende status voor meetgaten in de samenvatting.
+- Werk de bestaande app bij om historie, instellingen, slug en automatische updates te behouden.
+
 # 0.4.0
 
 - Download alle beschikbare diagnostiek via één ZIP-knop bovenaan het dashboard.

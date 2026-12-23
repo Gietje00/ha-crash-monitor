@@ -23,6 +23,7 @@ import diagnostics as diag
 import advanced as adv
 import logbook
 import reporting
+import smart
 
 LOG = logging.getLogger('crash-monitor')
 ROOT = Path(__file__).parent
@@ -177,7 +178,9 @@ class Store:
             CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS archive(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS hourly(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload TEXT NOT NULL);''')
+            CREATE TABLE IF NOT EXISTS hourly(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS smart_history(
+                ts INTEGER NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(ts,device));''')
             c.executescript(logbook.SCHEMA)
     @contextmanager
     def connect(self):
@@ -213,6 +216,22 @@ class Store:
     def sample(self,s):
         with self.connect() as c:
             c.execute('INSERT INTO samples(ts,payload) VALUES (?,?)',(s['ts'],compact(s)))
+    def save_smart(self, readings):
+        if not readings:
+            return
+        # A separate, bounded record per probe instead of repeating all attempts
+        # and diagnostic text in every 5-10 second process snapshot.
+        with self.connect() as c:
+            c.executemany("INSERT OR REPLACE INTO smart_history VALUES (?,?,?)",
+                          [(r["ts"], r["device"], compact(r)) for r in readings])
+            c.execute("""DELETE FROM smart_history WHERE rowid IN
+                         (SELECT rowid FROM smart_history ORDER BY ts DESC,device LIMIT -1 OFFSET 1024)""")
+
+    def smart_history(self, since, now):
+        with self.connect() as c:
+            rows = c.execute("SELECT payload FROM smart_history WHERE ts BETWEEN ? AND ? ORDER BY ts,device",
+                             (since, now))
+            return [json.loads(row[0]) for row in rows]
     def latest(self):
         with self.connect() as c:
             row=c.execute('SELECT payload FROM samples ORDER BY id DESC LIMIT 1').fetchone()
@@ -288,6 +307,7 @@ class Store:
                 c.execute('INSERT OR REPLACE INTO hourly VALUES (?,?,?)',(hour,len(samples),compact(summary)))
                 c.execute('INSERT OR REPLACE INTO archive VALUES (?,?,?)',(hour,len(samples),gzip.compress(compact(samples).encode(),compresslevel=3)))
         with self.connect() as c:
+            c.execute('DELETE FROM smart_history WHERE ts < ?', (now - 86400,))
             c.execute('DELETE FROM archive WHERE hour < ?',(now-self.archive_days*86400,))
             # Important reports receive priority, but cannot grow unbounded.
             c.execute("DELETE FROM events WHERE kind NOT IN ('oom','kernel_warning','host_reboot','monitor_interrupted','cloudflare_failure','cloudflare_recovery','tunnel_warning','connectivity_failure','connectivity_recovery','usb_disconnect','usb_reset','usb_timeout','uas_error','filesystem_error','disk_error','disk_missing','disk_returned','usb_speed_drop','disk_readonly','smart_failure','disk_latency','oom_counter','guard_attempt','guard_result') AND ts < ?",(now-90*86400,))
@@ -311,7 +331,7 @@ class Monitor:
         self.external=adv.External(options); self.store.on_event=self.external.enqueue
         self.storage_probe=adv.Storage(smart_device=options.get('smart_device',''))
         self.storage_status={}; self.live_sample={}; self.guard=adv.Guard(options)
-        self.last_oom=None; self.last_leak=0; self.last_smart_state=None
+        self.last_oom=None; self.last_leak=0; self.last_smart_state={}
         self.effective_interval=self.interval
         self.latency_since=None
         self.book = logbook.LogBook(self.store, self.stop)
@@ -335,7 +355,7 @@ class Monitor:
             self.store.set(key,False)
     def sample_once(self):
         s=self.sampler.collect(); s['connectivity']=dict(self.network_status); s['resources']=self.resource_status
-        s['storage_health']=self.storage_status
+        s['storage_health']=smart.compact_health(self.storage_snapshot())
         self.live_sample=s
         self.effective_interval=min(self.interval,5) if (s.get('ram_pct') or 0)>=80 or (s.get('memory_psi_avg10') or 0)>=3 else self.interval
         if (s.get('ram_pct') or 0)>=92:
@@ -432,23 +452,54 @@ class Monitor:
                         self.errors['tunnel']=type(e).__name__
                     self.tunnel_at=start
             self.stop.wait(10)
+    def storage_snapshot(self):
+        inventory = self.storage_status
+        health = self.storage_probe.probe.snapshot(inventory.get("devices", []), time.monotonic())
+        return {**inventory, **health}
+
+    def smart_tick(self, mono):
+        devices = self.storage_status.get("devices", [])
+        connected = {d["device"]: smart.identity(d) for d in devices}
+        self.last_smart_state = {key: value for key, value in self.last_smart_state.items()
+                                 if key in connected.values()}
+        fresh = self.storage_probe.probe.refresh(devices, mono, self.stop)
+        if not fresh:
+            return
+        writable = self.store.writable()
+        for row in fresh:
+            name, state, ts = row["device"], row["state"], row["ts"]
+            key = connected[name]
+            if state == "failing" and self.last_smart_state.get(key) != state:
+                fp = f"smart:{name}:{ts}"
+                self.external.enqueue(ts, "smart_failure", fp)
+                if writable:
+                    self.store.event(ts, "smart_failure", f"SMART meldt een fout op {name}", fp)
+            # Missing access or a standby period is not a recovery.
+            if state in ("ok", "failing"):
+                self.last_smart_state[key] = state
+        if writable:
+            self.store.save_smart(fresh)
+
+    def smart_loop(self):
+        while not self.stop.is_set():
+            try:
+                self.smart_tick(time.monotonic())
+                self.errors.pop("smart", None)
+            except Exception as exc:
+                self.errors["smart"] = type(exc).__name__
+            self.stop.wait(10 if self.storage_status else 1)
+
     def storage_loop(self):
         previous=None
         while not self.stop.is_set():
             try:
                 current=self.storage_probe.inventory()
-                current['smart']=self.storage_probe.smart_once(time.monotonic())
                 self.storage_status=current
                 ts=int(time.time())
                 for kind,detail in adv.storage_changes(previous,current):
                     fp=f'{kind}:{ts}:{detail}'
                     self.external.enqueue(ts,kind,fp)
                     if self.store.writable(): self.store.event(ts,kind,detail,fp)
-                smart=current['smart']['state']
-                if smart=='failing' and smart!=self.last_smart_state:
-                    fp=f'smart:{ts}'; self.external.enqueue(ts,'smart_failure',fp)
-                    if self.store.writable(): self.store.event(ts,'smart_failure','SMART meldt een fout',fp)
-                self.last_smart_state=smart
                 if current['state']=='ok': previous=current
                 self.errors.pop('storage_probe',None)
             except Exception as e:
@@ -507,7 +558,7 @@ class Monitor:
             self.stop.wait(30)
     def status(self):
         s=self.store.latest()
-        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':reporting.VERSION,'effective_interval':self.effective_interval,'storage_health':self.storage_status,'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
+        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':reporting.VERSION,'effective_interval':self.effective_interval,'storage_health':self.storage_snapshot(),'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -586,6 +637,7 @@ def main():
     monitor=Monitor(data,options); monitor.startup()
     workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True),threading.Thread(target=monitor.resource_loop,daemon=True),threading.Thread(target=monitor.storage_loop,daemon=True),threading.Thread(target=monitor.external_loop,daemon=True)]
     workers.append(threading.Thread(target=monitor.book.run, daemon=True))
+    workers.append(threading.Thread(target=monitor.smart_loop, daemon=True))
     for t in workers: t.start()
     server=Server(('0.0.0.0',8099),Handler); server.monitor=monitor; server.timeout=0.5
     def stop(*_): monitor.stop.set()

@@ -125,7 +125,9 @@ def detail(db, left, right, begin, options):
     signals = []
     if {"oom", "oom_counter"} & observed or (peak("oom_kill") > metrics.get("oom_kill", {}).get("min", 0)):
         signals.append("oom")
-    if observed & STORAGE:
+    storage = last.get("storage_health") or {}
+    smart_before = storage.get("smart_drives") or ([storage["smart"]] if storage.get("smart") else [])
+    if observed & STORAGE or any(d.get("state") in ("failing", "warning") for d in smart_before):
         signals.append("storage")
     if "kernel_warning" in observed:
         signals.append("kernel")
@@ -146,6 +148,7 @@ def detail(db, left, right, begin, options):
         "gap_s": right - left, "boot_ts": boot_at, "boot_local": local(boot_at) if boot_at else None,
         "type": kind, "label": LABELS[kind], "uptime_s": u1, "boot_before": prev_id, "boot_after": next_id,
         "window_start": samples[-1]["ts"], "count": len(samples), "metrics": metrics,
+        "smart_before": smart_before,
         "event_counts": dict(events), "kernel_log_counts": kernel, "event_ids": [e[0] for e in evidence], "signals": signals,
         "observations": [SIGNALS[key] for key in signals],
         "cause": "Onbekend",

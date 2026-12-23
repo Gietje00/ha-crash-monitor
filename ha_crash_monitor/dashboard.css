@@ -27,3 +27,22 @@
   .session { grid-template-columns: 1fr 1fr; }
   .session strong { grid-column: span 2; }
 }
+
+/* Physical disks, with separate acquisition status for each drive. */
+.drive-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:5px 12px; }
+.drive-head h3 { margin:0; }
+#usbstatus { margin-top:16px; overflow-wrap:anywhere; }
+.drive-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(345px,100%),1fr)); gap:12px; margin:9px 0; }
+.drive { border:1px solid var(--line); border-radius:10px; padding:13px; font-size:14px; min-width:0; }
+.drive p { margin:6px 0 0; }
+.drive-status { font-weight:650; font-size:12px; background:var(--bg); color:var(--warn);
+  border-radius:6px; padding:4px 8px; }
+.drive-status.ok { color:var(--accent); }
+.drive-status.pending { color:var(--muted); }
+.drive-status.failing { background:#a43042; color:#fff; }
+.drive-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(112px,100%),1fr));
+  border-block:1px solid var(--line); gap:8px; padding:10px 0; margin:12px 0; }
+.drive-stats dt { font-size:12px; color:var(--muted); }
+.drive-stats dd { font-weight:600; font-variant-numeric:tabular-nums; margin:0; font-size:17px; }
+#usbtab[aria-pressed=true], #memtab[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
+@media(max-width:480px) { #usbtab,#memtab { font-size:13px; padding:8px; } }
