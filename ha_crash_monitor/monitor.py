@@ -1,4 +1,5 @@
 """Read-only host monitor. No process command lines leave the sampler."""
+from contextlib import contextmanager, closing
 import csv
 import gzip
 import hashlib
@@ -20,6 +21,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent))
 import diagnostics as diag
 import advanced as adv
+import logbook
+import reporting
 
 LOG = logging.getLogger('crash-monitor')
 ROOT = Path(__file__).parent
@@ -175,15 +178,20 @@ class Store:
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS archive(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS hourly(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload TEXT NOT NULL);''')
+            c.executescript(logbook.SCHEMA)
+    @contextmanager
     def connect(self):
-        c = sqlite3.connect(self.path, timeout=5)
+        with closing(sqlite3.connect(self.path, timeout=5)) as c:
+            self._configure(c)
+            with c:
+                yield c
+    def _configure(self, c):
         c.execute('PRAGMA busy_timeout=5000')
         c.execute('PRAGMA synchronous=FULL')
         # Reserve WAL/headroom; SQLite cannot shrink an already oversized legacy DB here.
         page=c.execute('PRAGMA page_size').fetchone()[0]
         c.execute('PRAGMA max_page_count='+str(max(256,(self.max_mib*MIB-32*MIB)//page)))
         c.execute('PRAGMA journal_size_limit=8388608')
-        return c
     def get(self,key,default=None):
         with self.connect() as c:
             row=c.execute('SELECT value FROM meta WHERE key=?',(key,)).fetchone()
@@ -236,6 +244,7 @@ class Store:
                 writer.writerow(row)
         return out.getvalue().encode()
     def event(self,ts,kind,detail,fingerprint,anchor=None):
+        detail = logbook.redact(detail)
         anchor = ts if anchor is None else anchor
         with self.connect() as c:
             if c.execute('SELECT 1 FROM events WHERE fingerprint=?',(fingerprint,)).fetchone():
@@ -305,6 +314,8 @@ class Monitor:
         self.last_oom=None; self.last_leak=0; self.last_smart_state=None
         self.effective_interval=self.interval
         self.latency_since=None
+        self.book = logbook.LogBook(self.store, self.stop)
+        self.reports = reporting.Reports(self)
     def startup(self):
         previous=self.store.latest(); boot=read('/proc/sys/kernel/random/boot_id')
         now=int(time.time()); clean=self.store.get('clean_stop',False)
@@ -313,7 +324,8 @@ class Monitor:
         elif previous and not clean:
             self.store.event(now,'monitor_interrupted','Monitor niet netjes afgesloten; oorzaak onbekend.',f'interrupt:{previous["ts"]}',previous['ts'])
         self.store.set('clean_stop',False)
-        self.store.set('journal_since',now-7*86400)
+        if self.store.get('journal_since') is None:
+            self.store.set('journal_since',now-7*86400)
     def threshold(self,s,key,value,limit,detail):
         active=self.store.get(key,False)
         if value is not None and value>=limit and not active:
@@ -452,7 +464,7 @@ class Monitor:
     def journal_once(self):
         now=int(time.time()); since=max(now-7*86400,self.store.get('journal_since',now-7*86400)-120)
         # Explicit mounted host journal paths avoid relying on container machine-id.
-        dirs=[p for p in ('/var/log/journal','/run/log/journal') if Path(p).is_dir() and any(Path(p).glob('*/*.journal*'))]
+        dirs=logbook.journal_dirs()
         if not dirs:
             raise RuntimeError('Geen leesbaar hostjournal gevonden')
         for directory in dirs:
@@ -495,17 +507,18 @@ class Monitor:
             self.stop.wait(30)
     def status(self):
         s=self.store.latest()
-        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':'0.3.0','effective_interval':self.effective_interval,'storage_health':self.storage_status,'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
+        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':reporting.VERSION,'effective_interval':self.effective_interval,'storage_health':self.storage_status,'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup(); self.connection.settimeout(15)
     def log_message(self,*args):
         pass
-    def send_body(self,body,typ='application/json',status=200,filename=None):
+    def send_body(self,body,typ='application/json',status=200,filename=None,omitted=None):
         self.send_response(status); self.send_header('Content-Type',typ); self.send_header('Content-Length',str(len(body)))
         self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'")
+        if omitted is not None: self.send_header('X-Omitted-Reports', str(omitted))
         if filename: self.send_header('Content-Disposition',f'attachment; filename="{filename}"')
         self.end_headers(); self.wfile.write(body)
     def js(self,obj,status=200): self.send_body(compact(obj).encode(),status=status)
@@ -514,11 +527,22 @@ class Handler(BaseHTTPRequestHandler):
             self.js({'error':'Alleen Home Assistant Ingress'},403); return
         u=urlsplit(self.path); path=u.path; monitor=self.server.monitor
         try:
-            if path in ('/','/dashboard.html','/dashboard.js','/dashboard.css'):
+            if path in ('/','/dashboard.html','/dashboard.js','/bundle.js','/dashboard.css'):
                 file='dashboard.html' if path=='/' else path[1:]
                 typ={'html':'text/html; charset=utf-8','js':'text/javascript; charset=utf-8','css':'text/css; charset=utf-8'}[file.rsplit('.',1)[1]]
                 self.send_body((ROOT/file).read_bytes(),typ)
             elif path=='/api/status': self.js(monitor.status())
+            elif path=='/api/diagnosis':
+                self.js(monitor.reports.status())
+            elif path=='/api/export.zip':
+                if not monitor.reports.lock.acquire(blocking=False):
+                    self.js({'error':'Er wordt al een rapport gemaakt'}, 409)
+                    return
+                try:
+                    filename, body = monitor.reports.build(int(time.time()))
+                    self.send_body(body, 'application/zip', filename=filename, omitted=monitor.reports.last['omitted_reports'])
+                finally:
+                    monitor.reports.lock.release()
             elif path=='/api/hourly':
                 now=int(time.time()); self.js(monitor.store.aggregates(now-366*86400,now))
             elif re.fullmatch(r'/api/archive/\d{1,12}',path):
@@ -535,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
             elif re.fullmatch(r'/api/report/\d{1,12}',path):
                 id=int(path.rsplit('/',1)[1]); report=monitor.store.report(id)
                 if report is None: self.js({'error':'Rapport niet gevonden'},404)
-                else: self.send_body(report,filename=f'crashrapport-{id}.json')
+                else: self.send_body(reporting.encode(json.loads(report)),filename=f'crashrapport-{id}.json')
             else: self.js({'error':'Niet gevonden'},404)
         except (ValueError,OverflowError): self.js({'error':'Ongeldige aanvraag'},400)
         except (BrokenPipeError,ConnectionResetError): pass
@@ -561,6 +585,7 @@ def main():
     options=json.loads(read(data/'options.json') or '{}')
     monitor=Monitor(data,options); monitor.startup()
     workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True),threading.Thread(target=monitor.resource_loop,daemon=True),threading.Thread(target=monitor.storage_loop,daemon=True),threading.Thread(target=monitor.external_loop,daemon=True)]
+    workers.append(threading.Thread(target=monitor.book.run, daemon=True))
     for t in workers: t.start()
     server=Server(('0.0.0.0',8099),Handler); server.monitor=monitor; server.timeout=0.5
     def stop(*_): monitor.stop.set()

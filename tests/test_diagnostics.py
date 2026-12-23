@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import gzip
 import sys
 import tempfile
@@ -14,7 +15,7 @@ class DiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             path=Path(t)/'monitor.sqlite3'
             import sqlite3
-            with sqlite3.connect(path) as c:
+            with closing(sqlite3.connect(path)) as c, c:
                 c.execute('CREATE TABLE samples(id INTEGER PRIMARY KEY,ts INTEGER NOT NULL,payload TEXT NOT NULL)')
                 c.execute('INSERT INTO samples(ts,payload) VALUES (?,?)',(3601,json.dumps({'ts':3601,'ram_pct':10})))
             s=m.Store(path); s.sample({'ts':3610,'ram_pct':90}); s.event(3610,'oom','test','fingerprint')

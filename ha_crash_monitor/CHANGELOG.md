@@ -1,3 +1,12 @@
+# 0.4.0
+
+- Download alle beschikbare diagnostiek via één ZIP-knop bovenaan het dashboard.
+- Bewaar automatisch de beschikbare host-, kernel-, Core- en Supervisor-logs van de huidige en vijf vorige opstartsessies. Ontbrekende bronnen en begrenzingen zijn zichtbaar.
+- Vergelijk onderbrekingen met de voorafgaande metingen en herken terugkerende signalen. De herstarttijd staat los van de laatste meting.
+- Bekijk processen, verbindingen, USB, opslag, FFmpeg en crashrapporten in hetzelfde pakket.
+- Filter herkenbare geheimen en comprimeer logboeken binnen het bestaande opslagbudget.
+- Bestaande historie, slug, opties en losse exports blijven behouden. Controleer de ZIP voor het delen.
+
 # 0.3.0
 
 - USB/UAS/SSD- en bestandssysteemfouten, apparaatinventaris, snelheid, optionele SMART, uitgebreid kerneljournaal.

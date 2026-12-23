@@ -133,7 +133,7 @@ def send(url,payload=None):
     try:
         p=urlsplit(url)
         if p.scheme!='https' or not p.hostname or p.username or p.password or p.fragment: return 'invalid_url'
-        headers={'User-Agent':'HA-Crash-Monitor/0.3'}
+        headers={'User-Agent':'HA-Crash-Monitor/0.4'}
         data=None
         if payload is not None:
             data=json.dumps(payload,separators=(',',':'),allow_nan=False).encode()

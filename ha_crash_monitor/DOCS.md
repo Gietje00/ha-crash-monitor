@@ -1,13 +1,54 @@
-# HA Crash Monitor · 0.2.0
+# HA Crash Monitor · 0.4.0
 
-Lichtgewicht diagnose-app voor Home Assistant OS (amd64/arm64). De app verzamelt Linux-hostmetingen onafhankelijk van Home Assistant Core. Het dashboard wordt via de beveiligde Home Assistant Ingress aangeboden; als Core niet bereikbaar is, kan het dashboard ook onbereikbaar zijn terwijl de metingen doorgaan. Bij uitval van de gehele host stopt ook de monitor.
+De monitor verzamelt op Home Assistant OS (amd64 en arm64) metingen en logboeken, ook als Core niet bereikbaar is. Je opent het dashboard via Home Assistant Ingress. Bij een blokkade van de hele host stopt ook de monitor.
+
+## Na een storing
+
+1. Open **Crash Monitor**. Bovenaan zie je wanneer de laatste meting binnenkwam en hoeveel onderbrekingen er in de afgelopen 24 uur waren.
+2. Open **Logboeken en inhoud van de ZIP**. Controleer of de bronnen van de vorige sessies klaar zijn. Na een herstart kan het even duren voordat de Supervisor alle logs beschikbaar stelt.
+3. Kies **Volledig diagnoserapport downloaden**. Je krijgt één bestand met de naam `HA-Crash-Diagnose-JJJJ-MM-DD-UUMM.zip`. Op een iPhone kun je het via Bestanden delen.
+4. Begin bij `SAMENVATTING.txt`. Controleer vóór het delen welke gegevens in de ZIP staan. Herkenbare wachtwoorden, sleutels, tokens, cookies en adressen worden gefilterd. Namen, apparaatgegevens en vrije tekst kunnen nog persoonlijke informatie bevatten.
+
+Het dashboard blijft de losse CSV, gebeurtenisrapporten en het uurarchief aanbieden. De nieuwe export gebruikt dezelfde Ingress-toegang en vereist geen Terminal-app. Er worden geen rapporten automatisch verstuurd.
+
+## Inhoud van de ZIP
+
+| Bestand | Wat je erin vindt |
+| --- | --- |
+| `SAMENVATTING.txt` en `analyse.json` | Tijdstippen in Nederland, vergelijking van onderbrekingen, meetwaarden en mogelijke aanwijzingen |
+| `manifest.json` | Beschikbaarheid, opstart-ID, bron, aantal regels, beperkingen en eventueel overgeslagen detailrapporten |
+| `logs/sessie-0/` t/m `logs/sessie-5/` | Huidige en maximaal vijf voorgaande sessies met de beschikbare host-, kernel-, Core- en Supervisor-logs |
+| `metingen-24h.csv` en `grafiek-24h.json` | Individuele metingen en piekwaarden per tijdvak |
+| `processen-netwerk.jsonl` | Eén momentopname per vijf minuten plus de laatste meting voor de onderzochte onderbrekingen van die dag. Onder meer processen, containers, FFmpeg, add-ons en lokale en externe verbindingen |
+| `systeem.json` en `usb-opslag.json` | Laatste status, zichtbaarheidsproblemen, USB-apparaten, schijven, beschikbare SMART-waarden en opslagmeldingen |
+| `gebeurtenissen.json` en `rapporten/` | Gebeurtenissenoverzicht, de laatste zes herstart- of onderbrekingsrapporten en detailrapporten van de afgelopen 24 uur |
+
+## Hoe je de analyse leest
+
+Een meetgat is de tijd tussen twee metingen. De monitor telt een onderbreking zodra er weer een meting is en het tijdsverschil groter is dan 60 seconden én drie ingestelde meetintervallen. Een lopend meetgat wordt apart getoond. De analyse vergelijkt de laatste twaalf afgeronde meetgaten binnen maximaal zeven dagen aan bewaarde metingen. Het getal bovenaan telt alle meetgaten waarvan de meting in de laatste 24 uur hervat werd.
+
+De monitor vergelijkt de opstart-ID’s en schat de herstarttijd uit de uptime. Per onderbreking gebruikt hij maximaal dertig minuten aan voorafgaande metingen binnen dezelfde sessie. Gedateerde kernelmeldingen kunnen nog informatie geven tussen de laatste meting en de herstart. De opstartbelasting van de nieuwe sessie valt buiten de vergelijking. Ook onderhoud of een gestopte app kan een meetgat geven. Uitvalduur en oorzaak staan daarmee niet vast.
+
+De signalen omvatten USB- en opslagmeldingen, kernelwaarschuwingen, OOM, verbindingen, de ingestelde RAM- en FFmpeg-grens, geheugendruk of I/O-druk vanaf 10%, I/O-wachttijd vanaf 10%, temperatuur vanaf 85 °C en CPU vanaf 90% bij de laatste drie metingen. Ze dienen als aanwijzingen. Herhaalde signalen worden naast elkaar gezet. Door een harde blokkade of stroomuitval kunnen de laatste logregels verloren gaan.
+
+## Logboeken en limieten
+
+De monitor leest de beschikbare sessies automatisch bij het opstarten via de Supervisor en gebruikt het alleen-lezen hostjournal als terugval. Hij controleert de lopende sessie opnieuw na iedere verzamelronde met een pauze van 30 seconden. Als bronnen ontbreken, probeert hij eerdere sessies na twee rondes opnieuw en daarna elke dertig rondes. De export gebruikt de lokaal bewaarde gegevens. Een lege of onbereikbare bron wist de eerder verzamelde regels niet.
+
+Elke sessie heeft per bron ruimte voor de laatste 1.500 regels of 512 KiB, afhankelijk van welke grens eerst wordt bereikt. Voor een lopende bron worden na de eerste succesvolle controle per ronde maximaal 250 recente regels gelezen. Bij veel berichten tussen twee controles kunnen regels ontbreken. Lange regels van meer dan 4.096 tekens worden vervangen. De gefilterde logs staan gecomprimeerd in de bestaande SQLite-database, binnen het ingestelde opslagbudget van standaard 1.024 MiB. Actieve opslagdruk, de vrije-ruimtereserve en ontbrekende toegang worden in de bronstatus aangegeven.
+
+Eén export tegelijk houdt het geheugengebruik beperkt. Detailrapporten hebben samen een leesbudget van 80 MiB uitgepakt en een tijdsbudget van 22 seconden, met maximaal 12 MiB per rapport. Herstarts krijgen voorrang. Het overzicht blijft beschikbaar als een detailrapport te groot, beschadigd of overgeslagen is. De ZIP staat uitsluitend tijdens de download in het geheugen.
+
+## Bijwerken vanaf 0.3.0
+
+Werk de bestaande app bij via Home Assistant. Slug, database, historie, opties en de instelling voor automatische updates blijven behouden. Verwijder de app niet. Maak vooraf een back-up en bewaar die ook buiten de host. Er komen geen nieuwe rechten of automatische herstelacties bij. Bij de eerste start haalt de monitor alleen logs terug die de host nog heeft.
 
 ## Installatie
 1. Voeg de publieke GitHub-repository toe in Instellingen → Apps (of Add-ons) → App-/add-onwinkel → ⋮ → Repositories.
 2. Installeer HA Crash Monitor. Er wordt lokaal een containerimage gebouwd; doe dit bij voorkeur als er voldoende geheugen beschikbaar is. Er is geen vooraf gebouwd image in versie 0.1.0.
-3. Schakel **alleen voor deze app** de beveiligde modus uit (Protection mode). Dit is nodig voor `host_pid: true`. Laat deze aan als je de extra toegang niet accepteert; het dashboard zal melden dat de hostprocessen niet zichtbaar zijn. Er zijn geen Docker-socket, full_access, externe poorten of herstelacties ingesteld. Zie hieronder voor de nieuwe Supervisor-rechten.
+3. Schakel **alleen voor deze app** de beveiligde modus uit (Protection mode). Dit is nodig voor `host_pid: true`. Laat deze aan als je de extra toegang niet accepteert; het dashboard zal melden dat de hostprocessen niet zichtbaar zijn. Er zijn geen Docker-socket, full_access, externe poorten of herstelacties ingesteld. De bestaande Supervisor-rechten staan hieronder beschreven.
 4. Zet Starten bij opstarten aan en start de app. Open Web UI, eventueel via Zijbalk. Controleer of hostprocessen en hostjournal beschikbaar zijn.
-5. Na een eventuele crash: open Gebeurtenissen en download Rapport JSON. CSV bevat de laatste 24 uur. Op iOS kun je de JSON ook uit het tekstvak kopiëren. Verwijder gevoelige informatie voordat je rapporten deelt.
+5. Open na installatie de Web UI en test de volledige ZIP-download. Controleer in het manifest welke logbronnen beschikbaar zijn.
 
 ## Instellingen
 - `interval_seconds`: 5–60, standaard 10. RAM, swap, CPU, vrije schijfruimte, thermische zones en processen.
@@ -17,11 +58,11 @@ Lichtgewicht diagnose-app voor Home Assistant OS (amd64/arm64). De app verzamelt
 
 ## Metingen en crashrapporten
 - Top 12 processen op RSS; FFmpeg apart (maximaal 16 individuele regels, totaal voor alle zichtbare FFmpeg-processen). CPU per proces: 100% = één volledige CPU-kern. RSS kan gedeelde pagina's dubbel tellen. Namen van bekende diensten zijn lokale heuristieken; commandoregels worden nooit geëxporteerd. De container-ID wordt alleen getoond als deze uit `/proc/<pid>/cgroup` afleidbaar is. Dit is geen exacte koppeling aan een camera of integratie.
-- Hostjournal wordt iedere 30 seconden bevraagd; eerste keer tot zeven dagen terug, maximaal 500 relevante regels per journald-directory per scan. Kernelmeldingen over OOM, vastlopende taken, opslag en temperatuur worden als gebeurtenissen opgeslagen. Oude journalrecords kunnen geen eerdere meetgegevens terughalen. De zichtbaarheid is afhankelijk van de host en logretentie.
+- Hostjournal wordt iedere 30 seconden bevraagd; eerste keer tot zeven dagen terug, maximaal 2.000 relevante regels per journald-directory per scan. Kernelmeldingen over OOM, vastlopende taken, opslag en temperatuur worden als gebeurtenissen opgeslagen. Oude journalrecords kunnen geen eerdere meetgegevens terughalen. De zichtbaarheid is afhankelijk van de host en logretentie.
 - Bij een waarschuwing of crashindicatie wordt een gecomprimeerd rapport vastgelegd met maximaal 30 minuten voorafgaande metingen (maximaal 400 samples). Een gewijzigde boot-ID wordt als herstart geregistreerd; een niet-afgesloten monitor bij dezelfde boot als onderbreking. Een geplande of handmatige herstart is niet automatisch een crash. Bij een herstart eindigt het meetvenster bij de laatste beschikbare meting, niet noodzakelijk het precieze moment van de crash.
 - Maximaal 1000 gebeurtenissen met hun bijbehorende rapporten (150 zichtbaar in het dashboard). Data staat in `/data/monitor.sqlite3`, blijft behouden bij normale updates en herstarts. Maak ook een app-back-up. Verwijderen van de app inclusief data wist de historie. Bij een harde stroomonderbreking kan de laatste meting ontbreken.
 - Temperatuur is de hoogste zichtbare Linux thermal zone (geen garantie dat dit de CPU is). Schijf is het bestandssysteem van `/data`. Geen SMART-meting.
-- Er zijn geen automatische herstarts, geen procesbeëindiging en geen aanpassingen aan andere integraties. Het dashboard bevat uitsluitend GET-routes en is alleen bereikbaar via het Supervisor Ingress-IP. De app vereist wel host-PID-toegang voor procesdiagnostiek; dat vergroot de impact van een eventuele kwetsbaarheid.
+- Er zijn geen automatische herstarts of wijzigingen aan andere integraties. De bestaande optionele FFmpeg-beveiliging staat standaard uit. Het dashboard bevat uitsluitend GET-routes en is alleen bereikbaar via het Supervisor Ingress-IP. De app vereist wel host-PID-toegang voor procesdiagnostiek; dat vergroot de impact van een eventuele kwetsbaarheid.
 
 ## Test na installatie
 - Controleer na twee meetintervallen of CPU en FFmpeg-metingen zichtbaar zijn en de melding over host-PID ontbreekt.
@@ -31,7 +72,7 @@ Lichtgewicht diagnose-app voor Home Assistant OS (amd64/arm64). De app verzamelt
 
 ## 0.2.0 — instellingen en opslag
 
-Behoudt slug en /data/monitor.sqlite3. Maak voor de update een app-back-up. Stel public_url in op je eigen HTTPS-adres; laat leeg om uit te schakelen. Geen URL of token wordt naar GitHub of andere diensten gestuurd door de monitor; alleen de geconfigureerde HTTP-doelen worden bevraagd. Lokale URL is aanpasbaar. HTTP 2xx/3xx betekent bereikbaar, geen succesvolle login; 4xx/5xx is een foutstatus, niet automatisch een Cloudflare-storing. DNS/TLS/timeouts zijn aparte categorieën. Geen redirects, geen authenticatie voor publieke probes, geen onbewerkte HTML-export. Supervisor manager-role en Core API toegang zijn toegevoegd om per add-on statistieken en gefilterde Cloudflared-logs te lezen. Deze rechten staan technisch ook beheeracties toe; de code gebruikt uitsluitend GET-verzoeken en stelt geen beheerfuncties beschikbaar. addon_diagnostics=false stopt de statistieken en logverzoeken, maar trekt de containerrechten niet in. Geen Docker-socket. Cloudflared-logindicaties komen uit journald en begrensde Supervisor-logverzoeken (80 regels); geen gegarandeerde tunnelstatus of volledige add-onlogs. Container-RSS is een schatting per cgroup-ID, geen uniek geheugen; aparte Supervisor-statistieken leveren add-on-namen en geheugen/CPU elke 120 seconden (maximaal 40 diensten / 35 seconden per ronde). SSD-latentie komt uit Linux diskstats, geen SMART. Temperatuur is hoogste zichtbare thermal/hwmon, niet gegarandeerd CPU.
+Behoudt slug en /data/monitor.sqlite3. Maak voor de update een app-back-up. Stel public_url in op je eigen HTTPS-adres; laat leeg om uit te schakelen. Geen URL of token wordt naar GitHub of andere diensten gestuurd door de monitor; alleen de geconfigureerde HTTP-doelen worden bevraagd. Lokale URL is aanpasbaar. HTTP 2xx/3xx betekent bereikbaar, geen succesvolle login; 4xx/5xx is een foutstatus, niet automatisch een Cloudflare-storing. DNS/TLS/timeouts zijn aparte categorieën. Geen redirects, geen authenticatie voor publieke probes, geen onbewerkte HTML-export. Supervisor manager-role en Core API toegang zijn toegevoegd om per add-on statistieken en gefilterde Cloudflared-logs te lezen. Deze rechten staan technisch ook beheeracties toe; de code gebruikt uitsluitend GET-verzoeken en stelt geen beheerfuncties beschikbaar. addon_diagnostics=false stopt de add-onstatistieken en afzonderlijke Cloudflared-logverzoeken, maar trekt de containerrechten niet in. Geen Docker-socket. Cloudflared-logindicaties komen uit journald en begrensde Supervisor-logverzoeken (80 regels); geen gegarandeerde tunnelstatus of volledige add-onlogs. Container-RSS is een schatting per cgroup-ID, geen uniek geheugen; aparte Supervisor-statistieken leveren add-on-namen en geheugen/CPU elke 120 seconden (maximaal 40 diensten / 35 seconden per ronde). SSD-latentie komt uit Linux diskstats, geen SMART. Temperatuur is hoogste zichtbare thermal/hwmon, niet gegarandeerd CPU.
 
 retention_days blijft behouden (standaard 7, maximaal 14); archive_days standaard 90. Volledige verlopen UTC-uren worden in batches van 48 gecomprimeerd en transactioneel naar archive + hourly geschreven. Uurgemiddelden blijven zolang het budget ruimte biedt. Tot 1000 gecomprimeerde gebeurtenissen, belangrijke rapporten hebben voorrang; de lijst toont maximaal 150. max_storage_mib standaard 1024; SQLite paginabudget met 32 MiB marge, geen automatische VACUUM op oude DB. WAL en een reeds grotere DB kunnen fysieke limiet overschrijden; dashboard toont fysiek en logisch gebruik. Opslagdruk kan oude normale metingen verwijderen; bij min_free_mib (standaard 2048) pauzeert opslag van metingen. Historische aggregatie is geen onbeperkte garantie; oude data die 0.1.0 al verwijderde is niet terughaalbaar. Archiefdownloads in dashboard bij de laatste 48 uurarchieven; /api/hourly geeft maximaal een jaar samenvattingen.
 

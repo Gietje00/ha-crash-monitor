@@ -1,0 +1,206 @@
+"""Local-only, single-flight diagnostic ZIP. No external traffic or temporary log files."""
+import io
+import json
+from datetime import datetime
+import threading
+import time
+import zipfile
+import zlib
+
+import analysis
+import logbook
+
+MIB = 1024 * 1024
+REPORT_LIMIT = 12 * MIB
+REPORT_BUDGET = 80 * MIB
+VERSION = "0.4.0"
+
+
+def encode(value):
+    return json.dumps(logbook.safe(value), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def summary(result, snapshots, issues):
+    lines = [
+        f"HA Crash Monitor {VERSION}  |  {analysis.local(result['ts'])}",
+        "Tijden in Europe/Amsterdam. Meetbestanden gebruiken Unix-tijd in seconden.",
+        "", f"Onderbrekingen afgelopen 24 uur: {result['count_24h']}",
+        f"Vergeleken: {len(result['incidents'])} van {result['total']} meetgaten langer dan "
+        f"{result['threshold_s']} seconden sinds {analysis.local(result['from'])}.",
+        result["note"],
+    ]
+    if result["active_since"]:
+        lines.append("Laatste meting verouderd: " + analysis.local(result["active_since"]))
+    lines.extend(["", *result["patterns"]])
+    for item in result["incidents"]:
+        position = next((s["offset"] for s in snapshots["sessions"]
+                         if s["boot"] and s["boot"] == logbook.boot_id(item["boot_before"])), None)
+        lines.extend(["", item["label"], "Laatste meting  " + item["last_local"],
+                      "Eerste meting   " + item["first_local"],
+                      "Tussen metingen " + analysis.duration(item["gap_s"]),
+                      "Herstart rond   " + (item["boot_local"] or "niet vast te stellen"),
+                      f"Vooraf: {item['count']} metingen vanaf {analysis.local(item['window_start'])}"])
+        if position is not None:
+            lines.append(f"Logmap vooraf   logs/sessie-{-position}/ (indien beschikbaar)")
+        for field, name, unit in (("ram_pct", "RAM", "%"), ("cpu_pct", "CPU", "%"),
+                                  ("temperature_c", "Temperatuur", " °C"), ("memory_psi_avg10", "Geheugendruk", "%"),
+                                  ("iowait_pct", "I/O-wachttijd", "%"), ("disk_busy_pct", "Schijfbelasting", "%"),
+                                  ("ffmpeg_rss_mib", "FFmpeg", " MiB")):
+            metric = item["metrics"].get(field)
+            if metric:
+                lines.append(f"{name}: laatste {str(metric['last']) + unit if metric['last'] is not None else 'onbekend'}, "
+                             f"gemiddeld {metric['mean']}{unit}, hoogste {metric['max']}{unit}")
+            else:
+                lines.append(name + ": geen gegevens")
+        lines.extend(item["observations"] or ["Geen aanwijzing binnen de gecontroleerde grenzen."])
+        lines.append("Oorzaak onbekend. Controleer ook de logs rond de laatste meting.")
+    lines.extend(["", "LOGBOEKEN", "De bestanden bevatten het bewaarde einde van de logs per opstartsessie.",
+                  "Bij stroomverlies kunnen de laatste regels ontbreken. Controleer de bestanden voor delen."])
+    if snapshots["issue"]:
+        lines.append(snapshots["issue"])
+    for session in snapshots["sessions"]:
+        sources = []
+        for source, info in session["sources"].items():
+            value = f"{source}: {info['state']}"
+            if info.get("lines"):
+                value += f" ({info['lines']} regels" + (", begrensd" if info["clipped"] else "") + ")"
+            sources.append(value)
+        lines.append(f"Sessie {session['offset']}  " + " | ".join(sources))
+    lines.extend(["", "EXPORT", "Zie manifest.json voor bronnen, bewaarlimieten en ontbrekende rapporten.",
+                  "processen-netwerk.jsonl bevat een momentopname per 5 minuten en de laatste meting voor elk onderzocht meetgat van de dag.",
+                  *issues])
+    return "\n".join(lines) + "\n"
+
+
+def add_timeline(archive, store, since, now, incidents):
+    """Five-minute snapshots plus the final observation before each gap. Stream one sample at a time."""
+    fields = ("ts", "boot_id", "host_pid_visible", "process_count", "unread_processes",
+              "top", "top_cpu", "ffmpeg", "containers", "resources", "connectivity",
+              "storage_health", "disks", "oom_kill")
+    with store.connect() as db:
+        ids = set(db.execute("SELECT max(id) FROM samples WHERE ts BETWEEN ? AND ? GROUP BY ts/300",
+                             (since, now)).fetchall())
+        for gap in incidents:
+            if gap["last_ts"] >= since:
+                ids.update(db.execute("SELECT id FROM samples WHERE ts=? ORDER BY id DESC LIMIT 1", (gap["last_ts"],)))
+        with archive.open("processen-netwerk.jsonl", "w") as stream:
+            for ident in sorted(ids):
+                row = db.execute("SELECT payload FROM samples WHERE id=?", ident).fetchone()
+                if row:
+                    sample = json.loads(row[0])
+                    stream.write(encode({k: sample[k] for k in fields if k in sample}) + b"\n")
+
+
+def event_index(store, now):
+    with store.connect() as db:
+        rows = db.execute("SELECT id,ts,kind,detail FROM events WHERE ts<=? ORDER BY ts DESC,id DESC LIMIT 1000", (now,))
+        return [dict(zip(("id", "ts", "kind", "detail"), row)) for row in rows]
+
+
+def add_reports(archive, store, events, now):
+    """Prioritize restarts. Never inflate many detailed process snapshots at once."""
+    primary = {"host_reboot", "monitor_interrupted"}
+    restarts = [e for e in events if e["kind"] in primary]
+    others = [e for e in events if e["kind"] not in primary and e["ts"] >= now - analysis.DAY]
+    ordered = restarts[:6] + [e for e in restarts[6:] if e["ts"] >= now - analysis.DAY] + others
+    omitted = []
+    remaining = REPORT_BUDGET
+    deadline = time.monotonic() + 22
+    for event in ordered:
+        ident = event["id"]
+        if remaining <= 0 or time.monotonic() >= deadline:
+            omitted.append(ident)
+            continue
+        try:
+            with store.connect() as db:
+                row = db.execute("SELECT report FROM events WHERE id=? AND length(report)<=?", (ident, REPORT_LIMIT)).fetchone()
+            if not row:
+                omitted.append(ident)
+                continue
+            raw = logbook.unpack(row[0], min(REPORT_LIMIT, remaining))
+            payload = encode(json.loads(raw))
+            remaining -= len(raw.encode())
+            archive.writestr(f"rapporten/crashrapport-{ident}.json", payload)
+        except (ValueError, EOFError, OSError, zlib.error, RecursionError):
+            omitted.append(ident)
+    return omitted
+
+
+def add_logs(archive, book, snapshots, issues):
+    for session in snapshots["sessions"]:
+        key, index = session["boot"], -session["offset"]
+        if not key:
+            continue
+        for source, info in session["sources"].items():
+            if not info.get("lines"):
+                continue
+            try:
+                payload = book.read(key, source)
+            except (ValueError, OSError, EOFError, zlib.error):
+                payload = None
+            if payload:
+                path = f"logs/sessie-{index}/{source}.log"
+                archive.writestr(path, payload + "\n")
+                info["file"] = path
+            else:
+                info["state"] = "onleesbaar"
+                issues.append(f"Sessie {session['offset']} / {source} kon niet worden gelezen.")
+
+
+class Reports:
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.lock = threading.Lock()
+        self.analysis_lock = threading.Lock()
+        self.previous = None
+        self.last = None
+
+    def analyze(self, now, fresh=False):
+        with self.analysis_lock:
+            if fresh or not self.previous or not 0 <= now - self.previous["ts"] < 60:
+                m = self.monitor
+                self.previous = analysis.analyze(m.store, now, m.interval, m.days, m.options)
+            return self.previous
+
+    def status(self):
+        return {"analysis": self.analyze(int(time.time())), "logs": self.monitor.book.snapshot(),
+                "exporting": self.lock.locked(), "last_export": self.last}
+
+    def build(self, now):
+        m = self.monitor
+        result = self.analyze(now, fresh=True)
+        snapshots = m.book.snapshot()
+        current = m.status()
+        events = event_index(m.store, now)
+        timestamp = datetime.fromtimestamp(now, analysis.ZONE)
+        filename = timestamp.strftime("HA-Crash-Diagnose-%Y-%m-%d-%H%M.zip")
+        issues = []
+        since = now - analysis.DAY
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+            archive.writestr("analyse.json", encode(result))
+            archive.writestr("systeem.json", encode(current))
+            archive.writestr("gebeurtenissen.json", encode(events))
+            archive.writestr("usb-opslag.json", encode({"hardware": current["storage_health"],
+                                                       **m.store.storage_events()}))
+            archive.writestr("metingen-24h.csv", m.store.csv_export(since, now))
+            archive.writestr("grafiek-24h.json", encode(m.store.graph(since, now)))
+            add_timeline(archive, m.store, since, now, result["incidents"])
+            add_logs(archive, m.book, snapshots, issues)
+            missing = add_reports(archive, m.store, events, now)
+            if missing:
+                issues.append(f"{len(missing)} detailrapport(en) ontbreken door grootte, tijd of een leesfout.")
+            if not current["sample"]:
+                issues.append("Nog geen opgeslagen metingen.")
+            if not current["journal_ok"]:
+                issues.append("Kernelcontrole via het lokale journal nog niet bevestigd.")
+            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues))
+            archive.writestr("manifest.json", encode({
+                "version": VERSION, "ts": now, "local": analysis.local(now),
+                "logs": snapshots, "lines_per_source": logbook.TAIL_LINES,
+                "bytes_per_source": logbook.TAIL_BYTES, "metrics_since": since,
+                "events": len(events), "report_scope": "Laatste zes herstarts/onderbrekingen en gebeurtenissen van 24 uur",
+                "omitted_reports": missing, "notes": issues, "files": archive.namelist(),
+            }))
+        self.last = {"ts": now, "bytes": buf.tell(), "omitted_reports": len(missing)}
+        return filename, buf.getvalue()

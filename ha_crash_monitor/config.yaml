@@ -1,7 +1,7 @@
 name: HA Crash Monitor
-version: '0.3.0'
+version: '0.4.0'
 slug: ha_crash_monitor
-description: Lightweight host and FFmpeg diagnostics with persistent crash reports
+description: Host monitoring, automatic log collection and one-click ZIP diagnostics
 arch:
   - amd64
   - aarch64
