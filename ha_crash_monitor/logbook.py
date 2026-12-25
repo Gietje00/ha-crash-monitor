@@ -322,6 +322,8 @@ class LogBook:
     def run(self):
         round_number = 0
         while not self.stop.is_set():
+            if getattr(self,"progress",None):
+                self.progress()
             try:
                 # A delayed Supervisor may only expose older sessions after startup.
                 history = round_number in (0, 2) or round_number % 30 == 0

@@ -25,6 +25,8 @@ import logbook
 import reporting
 import smart
 import trends
+import watch
+import witness
 
 LOG = logging.getLogger('crash-monitor')
 ROOT = Path(__file__).parent
@@ -93,6 +95,7 @@ class Sampler:
         self.hardware = diag.Hardware(self.proc,self.sys)
         self.process_cache = None; self.process_at = 0
         self.growth = adv.Growth()
+        self.blocked = watch.Tasks()
     def collect(self):
         now, mono = time.time(), time.monotonic()
         s = meminfo(self.proc)
@@ -126,13 +129,17 @@ class Sampler:
             s.update(self.process_cache); s['process_age_s']=round(mono-self.process_at,1)
             return s
         processes, ffmpeg, current = [], [], {}
+        blocked = []
         count = unread = 0
         for path in self.proc.iterdir():
             if not path.name.isdigit():
                 continue
             count += 1
             try:
-                name, ticks, start, rss = stat_fields(read(path/'stat'))
+                stat = read(path/'stat')
+                name, ticks, start, rss = stat_fields(stat)
+                if stat[stat.rindex(')')+2:].startswith('D '):
+                    blocked.append((int(path.name),start,name,path))
                 pid = int(path.name); key = (pid,start)
                 previous = self.previous.get(key)
                 cpu = round(max(0,ticks-previous)/CLOCK/(mono-self.last_mono)*100,1) if previous is not None and self.last_mono is not None and mono>self.last_mono else None
@@ -140,6 +147,7 @@ class Sampler:
                 processes.append((rss, pid, name, cpu, path, start))
             except (ValueError, IndexError, OSError):
                 unread += 1
+        s["blocked_processes"] = self.blocked.observe(blocked, mono, s["host_pid_visible"])
         self.previous, self.last_mono = current, mono
         def render(p):
             rss,pid,name,cpu,path,start = p
@@ -162,7 +170,7 @@ class Sampler:
             item['rss_mib']+=rss/MIB; item['cpu_pct']+=(cpu or 0); item['processes']+=1
         s['containers']=sorted(groups.values(),key=lambda x:x['rss_mib'],reverse=True)[:32] if s['host_pid_visible'] else []
         s['top_cpu']=[render(p) for p in sorted(processes,key=lambda p:p[3] or 0,reverse=True)[:12]] if s['host_pid_visible'] else []
-        self.process_cache={k:s[k] for k in ('process_count','unread_processes','top','ffmpeg','ffmpeg_count','ffmpeg_rss_mib','containers','top_cpu')}; self.process_at=mono
+        self.process_cache={k:s[k] for k in ('blocked_processes','process_count','unread_processes','top','ffmpeg','ffmpeg_count','ffmpeg_rss_mib','containers','top_cpu')}; self.process_at=mono
         s['process_age_s']=0
         return s
 
@@ -184,6 +192,7 @@ class Store:
                 ts INTEGER NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(ts,device));''')
             c.executescript(logbook.SCHEMA)
             c.executescript(trends.SCHEMA)
+            c.executescript(watch.SCHEMA)
     @contextmanager
     def connect(self):
         with closing(sqlite3.connect(self.path, timeout=5)) as c:
@@ -215,9 +224,11 @@ class Store:
         return {'physical_bytes':physical,'used_bytes':used,'max_bytes':self.max_mib*MIB,'free_bytes':shutil.disk_usage(Path(self.path).parent).free,'reserve_bytes':self.reserve_mib*MIB,'archive_hours':archived,'hourly_hours':hourly}
     def writable(self):
         return shutil.disk_usage(Path(self.path).parent).free>self.reserve_mib*MIB
-    def sample(self,s):
+    def sample(self,s,batch=None):
         with self.connect() as c:
             c.execute('INSERT INTO samples(ts,payload) VALUES (?,?)',(s['ts'],compact(s)))
+            if batch:
+                c.execute('INSERT INTO flight(ts,boot,payload) VALUES(?,?,?)',(s['ts'],s.get('boot_id'),batch))
     def save_smart(self, readings, devices=(), boot=None):
         if not readings:
             return
@@ -303,7 +314,7 @@ class Store:
         with self.connect() as c:
             row=c.execute('SELECT report FROM events WHERE id=?',(id,)).fetchone()
         return gzip.decompress(row[0]) if row else None
-    def prune(self,now,days):
+    def prune(self,now,days,interval=10):
         # Archive complete UTC hours transactionally, bounded work per maintenance pass.
         cutoff=((now-days*86400)//3600)*3600
         with self.connect() as c:
@@ -322,6 +333,7 @@ class Store:
                 c.execute('INSERT OR REPLACE INTO hourly VALUES (?,?,?)',(hour,len(samples),compact(summary)))
                 c.execute('INSERT OR REPLACE INTO archive VALUES (?,?,?)',(hour,len(samples),gzip.compress(compact(samples).encode(),compresslevel=3)))
         with self.connect() as c:
+            watch.prune(c, now, days, max(60,3*interval))
             c.execute('DELETE FROM smart_history WHERE ts < ?', (now - 86400,))
             trends.prune(c, now - min(days, 7) * trends.DAY)
             c.execute('DELETE FROM archive WHERE hour < ?',(now-self.archive_days*86400,))
@@ -352,7 +364,12 @@ class Monitor:
         self.last_oom=None; self.last_leak=0; self.last_smart_state={}
         self.effective_interval=self.interval
         self.latency_since=None
+        self.sampler.blocked.max_gap = max(20, self.interval*1.5)
+        self.watch = watch.Watch(self.interval)
+        self.witness = witness.Client(options.get("witness_pair"))
+        self.fast_probe = watch.Probe()
         self.book = logbook.LogBook(self.store, self.stop)
+        self.book.progress = lambda: self.watch.pulse("logs")
         self.reports = reporting.Reports(self)
     def startup(self):
         previous=self.store.latest(); boot=read('/proc/sys/kernel/random/boot_id')
@@ -375,24 +392,38 @@ class Monitor:
         s=self.sampler.collect(); s['connectivity']=dict(self.network_status); s['resources']=self.resource_status
         s['storage_health']=smart.compact_health(self.storage_snapshot())
         self.live_sample=s
+        self.watch.start_write(s)
         self.effective_interval=min(self.interval,5) if (s.get('ram_pct') or 0)>=80 or (s.get('memory_psi_avg10') or 0)>=3 else self.interval
         if (s.get('ram_pct') or 0)>=92:
             self.external.enqueue(s['ts'],'critical_memory','critical:'+str(s['ts']//300))
         oom=s.get('oom_kill')
-        if oom is not None and self.last_oom is not None and oom>self.last_oom:
-            fp=f'oom-counter:{s.get("boot_id")}:{oom}'
-            self.external.enqueue(s['ts'],'oom_counter',fp)
-            if self.store.writable(): self.store.event(s['ts'],'oom_counter',f'Kernel OOM-teller {self.last_oom} -> {oom}',fp)
-        self.last_oom=oom
-        if not self.store.writable():
-            self.errors['storage']='Vrije schijfruimte onder reserve; metingen tijdelijk niet opgeslagen'; return
-        self.errors.pop('storage',None)
+        previous_oom = self.last_oom
+        oom_key = None
+        if oom is not None and previous_oom is not None and oom>previous_oom:
+            oom_key=f'oom-counter:{s.get("boot_id")}:{oom}'
+            self.external.enqueue(s['ts'],'oom_counter',oom_key)
         try:
-            self.store.sample(s)
-        except sqlite3.OperationalError as e:
-            if getattr(e,'sqlite_errorcode',None)!=sqlite3.SQLITE_FULL: raise
-            self.store.prune(s['ts'],self.days)
-            self.store.sample(s)
+            if not self.store.writable():
+                self.errors["storage"]="Vrije schijfruimte onder reserve. Opslag is gepauzeerd."
+                self.watch.failed("reserve")
+                return
+            seq,batch = self.watch.batch()
+            try:
+                self.store.sample(s,batch)
+            except sqlite3.OperationalError as e:
+                if getattr(e,'sqlite_errorcode',None)!=sqlite3.SQLITE_FULL:
+                    raise
+                self.store.prune(s["ts"],self.days,self.interval)
+                self.store.sample(s,batch)
+        except Exception:
+            self.watch.failed()
+            raise
+        # The context manager has committed and closed the SQLite connection.
+        self.watch.committed(s,seq)
+        self.last_oom = oom
+        if oom_key:
+            self.store.event(s["ts"],"oom_counter",f"Kernel OOM-teller {previous_oom} -> {oom}",oom_key)
+        self.errors.pop("storage",None)
         self.threshold(s,'ram_warning',s['ram_pct'],self.options.get('memory_warning_percent',90),f'RAM-gebruik {s["ram_pct"]}%')
         if s['host_pid_visible']:
             self.threshold(s,'ffmpeg_warning',s['ffmpeg_rss_mib'],self.options.get('ffmpeg_warning_mib',512),f'FFmpeg totaal RSS {s["ffmpeg_rss_mib"]} MiB')
@@ -419,7 +450,7 @@ class Monitor:
             self.guard.terminate(candidate,time.monotonic(),stat_fields)
             self.store.event(s['ts'],'guard_result',self.guard.status,f'guard-result:{s["ts"]}')
         if s['ts']-self.last_prune>=3600:
-            self.store.prune(s['ts'],self.days); self.last_prune=s['ts']
+            self.store.prune(s['ts'],self.days,self.interval); self.last_prune=s['ts']
     def sample_loop(self):
         while not self.stop.is_set():
             start=time.monotonic()
@@ -430,6 +461,7 @@ class Monitor:
             self.stop.wait(max(0.1,self.effective_interval-(time.monotonic()-start)))
     def network_loop(self):
         while not self.stop.is_set():
+            self.watch.pulse("network")
             try:
                 current=self.network.collect(); self.network_status=current
                 for name,result in current.items():
@@ -447,6 +479,7 @@ class Monitor:
             self.stop.wait(30)
     def resource_loop(self):
         while not self.stop.is_set():
+            self.watch.pulse("resources")
             if self.options.get('addon_diagnostics',True):
                 start=time.monotonic()
                 if start-self.resource_at>=120 or not self.resource_at:
@@ -516,6 +549,7 @@ class Monitor:
 
     def smart_loop(self):
         while not self.stop.is_set():
+            self.watch.pulse("smart")
             try:
                 self.smart_tick(time.monotonic())
                 self.errors.pop("smart", None)
@@ -526,6 +560,7 @@ class Monitor:
     def storage_loop(self):
         previous=None
         while not self.stop.is_set():
+            self.watch.pulse("storage")
             try:
                 current=self.storage_probe.inventory()
                 self.storage_status=current
@@ -539,10 +574,46 @@ class Monitor:
             except Exception as e:
                 self.errors['storage_probe']=type(e).__name__
             self.stop.wait(10)
+    def fast_once(self):
+        generations = {d["device"]:d.get("diskseq") for d in self.storage_status.get("devices", [])}
+        row = self.fast_probe.collect(int(time.time()),time.monotonic(),generations)
+        self.watch.pulse("fast")
+        self.watch.record(row,self.external)
+        self.watch.issue = None
+
+    def fast_loop(self):
+        while not self.stop.is_set():
+            start = time.monotonic()
+            try:
+                self.fast_once()
+            except Exception as exc:
+                self.watch.issue = type(exc).__name__
+            self.stop.wait(max(0.1, 1 - (time.monotonic()-start)))
+
+    def start_workers(self):
+        jobs = {"sample":self.sample_loop, "journal":self.journal_loop, "network":self.network_loop,
+                "resources":self.resource_loop, "storage":self.storage_loop, "external":self.external_loop,
+                "logs":self.book.run, "smart":self.smart_loop, "fast":self.fast_loop,
+                "tasks":lambda:self.watch.check_tasks(self.stop),
+                "kernel":lambda:self.watch.follow(self.stop,self.external)}
+        if self.witness.enabled:
+            jobs["witness"] = lambda:self.witness.run(self.stop,self.watch)
+        self.watch.arm(jobs)
+        workers = [threading.Thread(name=name,target=run,daemon=True) for name,run in jobs.items()]
+        for t in workers:
+            t.start()
+        return workers
+
+    def health(self):
+        # This route must remain usable when SQLite is blocked.
+        return dict(**self.watch.snapshot(), witness=self.witness.status(), labels=watch.WORKERS,
+                    flags=watch.LABELS, external=dict(self.external.status))
+
     def external_loop(self):
         while not self.stop.is_set():
+            self.watch.pulse("external")
             try:
-                self.external.tick(self.live_sample,self.network_status,time.monotonic())
+                self.external.tick(self.live_sample,self.network_status,time.monotonic(),self.watch.snapshot())
                 self.errors.pop('external',None)
             except Exception as e: self.errors['external']=type(e).__name__
             self.stop.wait(5)
@@ -585,6 +656,7 @@ class Monitor:
                 except (ValueError,KeyError,TypeError): continue
     def journal_loop(self):
         while not self.stop.is_set():
+            self.watch.pulse("journal")
             try:
                 self.journal_once(); self.errors.pop('journal',None)
             except Exception as e:
@@ -592,7 +664,7 @@ class Monitor:
             self.stop.wait(30)
     def status(self):
         s=self.store.latest()
-        return {'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':reporting.VERSION,'effective_interval':self.effective_interval,'storage_health':self.storage_snapshot(),'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
+        return {'watch':self.health(),'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':reporting.VERSION,'effective_interval':self.effective_interval,'storage_health':self.storage_snapshot(),'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -616,6 +688,9 @@ class Handler(BaseHTTPRequestHandler):
                 file='dashboard.html' if path=='/' else path[1:]
                 typ={'html':'text/html; charset=utf-8','js':'text/javascript; charset=utf-8','css':'text/css; charset=utf-8'}[file.rsplit('.',1)[1]]
                 self.send_body((ROOT/file).read_bytes(),typ)
+            elif path=='/api/watch': self.js(monitor.health())
+            elif path=='/api/witness.py':
+                self.send_body((ROOT/'witness.py').read_bytes(),'application/octet-stream',filename='HA-Buitenmonitor.py')
             elif path=='/api/status': self.js(monitor.status())
             elif path=='/api/diagnosis':
                 self.js(monitor.reports.status())
@@ -674,10 +749,7 @@ def main():
     data=Path('/data'); data.mkdir(exist_ok=True)
     options=json.loads(read(data/'options.json') or '{}')
     monitor=Monitor(data,options); monitor.startup()
-    workers=[threading.Thread(target=monitor.sample_loop,daemon=True),threading.Thread(target=monitor.journal_loop,daemon=True),threading.Thread(target=monitor.network_loop,daemon=True),threading.Thread(target=monitor.resource_loop,daemon=True),threading.Thread(target=monitor.storage_loop,daemon=True),threading.Thread(target=monitor.external_loop,daemon=True)]
-    workers.append(threading.Thread(target=monitor.book.run, daemon=True))
-    workers.append(threading.Thread(target=monitor.smart_loop, daemon=True))
-    for t in workers: t.start()
+    workers=monitor.start_workers()
     server=Server(('0.0.0.0',8099),Handler); server.monitor=monitor; server.timeout=0.5
     def stop(*_): monitor.stop.set()
     signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop)

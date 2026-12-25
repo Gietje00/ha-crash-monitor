@@ -145,5 +145,28 @@ function testDiskCards() {
   assert.equal(banner.hidden,false);
   ctx.smartAlerts([{...current,ts:current.ts-90000}]);
   assert.equal(banner.hidden,true);
+  const pulse={measured_ts:120,committed_at:121,committed_sample_ts:120,write_state:'ok',
+    pending:2,failed_writes:0,dropped:0,kernel:[],commit_ms:10.4,
+    latest:{ts:124,flags:[],disks:[{device:'sda',pending:0,stalled_s:0}]},
+    flags:{write_error:'Schrijffout',disk_stall:'I/O vertraagd',worker_late:'Taak loopt achter'},
+    workers:{fast:{state:'ok',age_s:1}},labels:{fast:'Secundemeting'},witness:{state:'disabled'}};
+  ctx.drawWatch(pulse);
+  assert.match(text(nodes.get('pulse-grid')),/Opslag bevestigd/);
+  assert.match(text(nodes.get('watch-state')),/Actief/);
+  assert.equal(nodes.get('watch-alerts').hidden,true);
+  assert.match(text(nodes.get('outside-state')),/koppelen/);
+  ctx.drawWatch({...pulse,write_state:'write_error',workers:{fast:{state:'late',age_s:30}},
+    latest:{ts:122,flags:['disk_stall']},thread_scan:{ts:121,items:[{pid:45,name:'worker',observed_s:17}]},
+    witness:{state:'linked',latest:{ts:123,router:1,host:1,observer:200,core:502,public:-2}}});
+  assert.equal(nodes.get('watch-alerts').hidden,false);
+  assert.match(text(nodes.get('watch-alerts')),/Schrijffout/);
+  assert.match(text(nodes.get('watch-alerts')),/I.O vertraagd/);
+  assert.match(text(nodes.get('watch-alerts')),/Taak loopt achter/);
+  assert.match(text(nodes.get('watch-io')),/TID 45/);
+  assert.match(text(nodes.get('outside-results')),/HTTP 502/);
+  assert.match(text(nodes.get('outside-results')),/Time-out/);
+  ctx.drawWatch({...pulse,latest:null,write_state:'pending'});
+  assert.match(text(nodes.get('watch-state')),/Starten/);
+
 }
 testDiskCards();

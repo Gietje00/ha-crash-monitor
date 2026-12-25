@@ -1,5 +1,5 @@
 name: HA Crash Monitor
-version: '0.4.2'
+version: '0.5.0'
 slug: ha_crash_monitor
 description: Host monitoring, automatic log collection and one-click ZIP diagnostics
 arch:
@@ -31,6 +31,7 @@ options:
   supervisor_probe: true
   addon_diagnostics: true
   smart_device: 'auto'
+  witness_pair: ''
   heartbeat_url: ''
   external_event_url: ''
   protect_ffmpeg: false
@@ -48,6 +49,7 @@ schema:
   supervisor_probe: bool
   addon_diagnostics: bool
   smart_device: str?
+  witness_pair: password?
   heartbeat_url: password?
   external_event_url: password?
   protect_ffmpeg: bool

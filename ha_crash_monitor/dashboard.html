@@ -1,4 +1,4 @@
-<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HA Crash Monitor</title><link rel="stylesheet" href="dashboard.css"><script defer src="dashboard.js"></script><script defer src="bundle.js"></script></head><body><main><header><div><p class="eyebrow">SYSTEEMDIAGNOSTIEK · V0.4.2</p><h1>HA Crash Monitor</h1><p class="muted">Onafhankelijke bewaking van je Home Assistant-host</p></div><div id="status" class="status">Verbinding maken…</div></header><div id="notice" role="status" class="notice" hidden></div>
+<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HA Crash Monitor</title><link rel="stylesheet" href="dashboard.css"><script defer src="dashboard.js"></script><script defer src="bundle.js"></script></head><body><main><header><div><p class="eyebrow">SYSTEEMDIAGNOSTIEK · V0.5.0</p><h1>HA Crash Monitor</h1><p class="muted">Home Assistant OS · opslag, processen en bereikbaarheid</p></div><div id="status" class="status">Verbinding maken…</div></header><div id="notice" role="status" class="notice" hidden></div>
 <section class="panel diagnosis" aria-labelledby="diagnosistitle">
   <div class="sectionhead">
     <div>
@@ -13,10 +13,30 @@
   </div>
   <div id="zipstate" role="status" class="muted"></div>
   <div id="smartalerts" class="notice" role="status" hidden></div>
+  <section id="progress" aria-labelledby="progress-title">
+    <div class="sectionhead"><h3 id="progress-title">Live bewaking</h3><span id="watch-state" role="status">Gegevens ophalen…</span></div>
+    <div id="pulse-grid"></div>
+    <div id="watch-alerts" role="status" hidden></div>
+    <details class="watch-fold">
+      <summary>Schijfopdrachten, wachtende processen en controles</summary>
+      <div id="watch-io"></div><div id="watch-workers"></div>
+    </details>
+    <details class="watch-fold">
+      <summary id="outside-state">Buitenmonitor koppelen</summary>
+      <div id="outside-results"></div>
+      <ol>
+        <li>Download de buitenmonitor op een tweede computer met Python 3.10 of hoger. Laat die computer aan op je thuisnetwerk.</li>
+        <li>Start het bestand met Python. Vul het lokale IP-adres van de Home Assistant-host in. De router en het publieke adres zijn optioneel.</li>
+        <li>Plak de privécode uit het venster bij <code>witness_pair</code> in de appconfiguratie. Sla op en herstart alleen de app. Laat het venster open.</li>
+      </ol>
+      <p class="muted">Alleen voor een vertrouwd thuisnetwerk. TCP 48571 is alleen nodig op de tweede computer voor de HA-host. Gebruik geen port forwarding. De numerieke metingen zijn ondertekend en ongecodeerd. Houd de privécode voor jezelf.</p>
+      <a class="outside-link" href="api/witness.py" download="HA-Buitenmonitor.py">Buitenmonitor downloaden (.py)</a>
+    </details>
+  </section>
   <div id="incidents"></div>
   <details id="logdetails">
     <summary>Logboeken en inhoud van de ZIP</summary>
-    <p>24 uur metingen en grafiekgegevens, crashrapporten, processen, verbindingen, hardware, SMART per schijf met maximaal 7 dagen historie en een samenvatting. De logs bevatten de laatst bewaarde regels per bron.</p>
+    <p>Secundemetingen, opslagbevestigingen, buitenmonitor (indien gekoppeld), 24 uur metingen en grafiekgegevens, crashrapporten, processen, verbindingen, hardware, SMART per schijf met maximaal 7 dagen historie en een samenvatting. De logs bevatten de laatst bewaarde regels per bron.</p>
     <div id="sessions"></div>
     <p class="muted">Een stroomonderbreking kan de laatste regels wissen. Herkenbare geheimen worden afgeschermd. Controleer het bestand voor je het deelt.</p>
   </details>

@@ -15,14 +15,15 @@ import diagnostics as diag
 
 RULES=(
  ('oom',r'out of memory|oom-kill|killed process'),
- ('usb_disconnect',r'usb .*disconnect'),
+ ('usb_disconnect',r'usb .*disconnect|xhci.*(?:host controller not responding|host controller died|hc died|controller is dead)'),
+ ('usb_power',r'(?:usb|hub).*over.current|over.current (?:condition|change) on port'),
  ('usb_reset',r'usb .*reset .*speed|reset SuperSpeed|reset high-speed'),
  ('usb_timeout',r'usb .*(?:timed out|timeout|error -110|not accepting address|device descriptor read|error -71|error -32)'),
  ('uas_error',r'uas.*(?:abort|reset|error|timeout|failed)|usb-storage.*(?:error|timeout|reset)'),
  ('filesystem_error',r'EXT4-fs.*(?:error|abort|remounting filesystem read-only)|BTRFS.*(?:error|corrupt)|XFS.*(?:error|shutdown)'),
  ('disk_error',r'I/O error|Buffer I/O|blk_update_request|critical medium error|rejecting I/O|ata\d.*(?:failed|error|reset|timeout)|nvme.*(?:timeout|reset)|scsi.*(?:abort|timeout|error)|sd .*FAILED Result'),
  ('usb_connect',r'usb .*new .*USB device'),
- ('kernel_warning',r'kernel panic|soft lockup|hard lockup|blocked for more than|critical temperature|thermal.*(?:critical|shutdown)|watchdog.*(?:lockup|timeout)|rcu.*stall|segfault|general protection fault|machine check|hardware error'),
+ ('kernel_warning',r'kernel panic|soft lockup|hard lockup|blocked for more than|critical temperature|thermal.*(?:critical|shutdown)|watchdog.*(?:lockup|timeout)|rcu.*stall|segfault|general protection fault|machine check|hardware error|NMI watchdog.*lockup|BUG: unable to handle|watchdog.*did not stop|hung_task:|rcu.*self-detected stall|MCE:.*(?:fatal|uncorrected)'),
 )
 PATTERN='(?i)'+'|'.join('(?:'+v+')' for _,v in RULES)
 def classify(msg):
@@ -148,19 +149,26 @@ class External:
             self.seen.append(fingerprint)
             if len(self.queue)==self.queue.maxlen: self.dropped+=1
             self.queue.append({'ts':ts,'kind':kind,'id':hashlib.sha256(fingerprint.encode()).hexdigest()})
-    def tick(self,sample,network,mono):
-        if mono-self.last_heartbeat>=30:
-            if self.heartbeat:
-                if sample and 0 <= time.time()-sample['ts'] <= 90:
-                    self.status['heartbeat'] = send(self.heartbeat)
-                else:
-                    self.status['heartbeat'] = 'stale_sample'
-            self.last_heartbeat=mono
+    def tick(self,sample,network,mono,write=None):
+        # Fail closed. A live or previous-boot sample alone is never confirmation.
+        if self.heartbeat:
+            state = (write or {}).get("write_state", "pending")
+            ts = (write or {}).get("committed_sample_ts")
+            if state != "ok":
+                self.status["heartbeat"] = state
+            elif ts is None or not 0 <= time.time()-ts <= 90:
+                self.status["heartbeat"] = "stale_sample"
+            elif mono-self.last_heartbeat >= 30:
+                self.status["heartbeat"] = send(self.heartbeat)
+                self.last_heartbeat = mono
         if self.endpoint:
             with self.lock: item=self.queue[0] if self.queue else None
             if item:
                 payload={**item,'ram_pct':sample.get('ram_pct'),'ffmpeg_rss_mib':sample.get('ffmpeg_rss_mib'),
                          'oom_kill':sample.get('oom_kill'),'connectivity':{k:v.get('state') for k,v in network.items()}}
+                if write is not None:
+                    payload.update(write_state=write["write_state"],committed_at=write["committed_at"],
+                                   commit_age_s=write["commit_age_s"])
                 self.status['events']=send(self.endpoint,payload)
                 if self.status['events']=='ok':
                     with self.lock:

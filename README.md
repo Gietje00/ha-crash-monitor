@@ -1,6 +1,44 @@
-# HA Crash Monitor · 0.4.2
+# HA Crash Monitor · 0.5.0
 
 De monitor verzamelt op Home Assistant OS (amd64 en arm64) metingen en logboeken, ook als Core niet bereikbaar is. Je opent het dashboard via Home Assistant Ingress. Bij een blokkade van de hele host stopt ook de monitor.
+
+## Wat je bij een vastloper kunt zien
+
+Bovenaan het dashboard staan drie tijden in Nederlandse tijd. **Secundemeting** komt uit Linux. **Volledige meting** is het tijdstip van de laatste verzamelde systeemmeting. **Opslag bevestigd** is het moment waarop SQLite het opslaan van een volledige meting heeft afgerond. Bij de details zie je welke meting dat was. Het dashboard vraagt deze informatie elke vijf seconden uit het geheugen op. Vernieuwen vereist nog wel een werkende verbinding met Ingress.
+
+- Blijft de secundemeting doorlopen terwijl de opslag achterblijft, kijk dan naar de schrijfstatus en de openstaande schijfopdrachten. De monitor doet geen extra schrijftest op de SSD. Een bevestiging door SQLite is geen hardwaretest.
+- Bij een schrijffout, onvoldoende vrije ruimte, een schrijfactie vanaf vijf seconden of uitblijvende bevestiging langer dan tweemaal het ingestelde meetinterval plus vijf seconden houdt de monitor de optionele HTTPS-heartbeat tegen. De heartbeat blijft ook uit zolang er na de appstart geen bevestigde meting is. De buitenmonitor ontvangt waar mogelijk nog wel het aparte levenssignaal met de opslagstatus.
+- De monitor controleert iedere seconde de CPU, beschikbaar geheugen, I/O-druk, wachtende taken en de openstaande opdrachten per schijf. Hij signaleert vanaf tien seconden onafgebroken openstaande I/O zonder waargenomen voltooiing. Dit is een aanwijzing. Linux levert hiervoor totalen per schijf en geen unieke opdracht-ID’s.
+- De gewone processcan registreert maximaal twaalf zichtbare processen in wachtstand D, met PID, procesnaam en beschikbaar wachtpunt. Herhaalde waarnemingen gelden alleen bij dezelfde PID en starttijd. Bij aanhoudende I/O-wachttijd controleert een aparte taak om de twee seconden ook maximaal 4.096 afzonderlijke threads. Dit werkt los van de database. Een proces kan tussendoor hebben gewerkt. Wachtstand D op zichzelf bewijst geen schijffout.
+- De interne bewaking controleert de voortgang van de achtergrondtaken. Waar het hostjournal leesbaar is, volgt een aparte taak nieuwe kernelwaarschuwingen. De normale journalcontrole blijft lopen. De app herstart de host en Core nooit automatisch.
+
+De app houdt maximaal 300 seconden aan lichte metingen in het geheugen. Hij slaat ze gecomprimeerd op bij de normale databaseopslag, standaard iedere tien seconden. Bij een harde blokkade kunnen de laatste gegevens uit het geheugen verloren gaan. Per onderhoudsronde bewaart de app het laatste uur en tot vijf minuten vóór maximaal twaalf meetgaten binnen de ingestelde periode van maximaal zeven dagen. Bij hervatting in dezelfde sessie kunnen gebufferde meetpunten uit het meetgat alsnog beschikbaar zijn.
+
+## Buitenmonitor op een tweede computer
+
+Dit onderdeel is optioneel. Zonder tweede computer werken de lokale controles en de ZIP ook. De bestaande HTTPS-instellingen blijven apart bruikbaar.
+
+1. Kies **Live bewaking → Buitenmonitor koppelen → Buitenmonitor downloaden** op een tweede computer met Python 3.10 of hoger. Voor Windows, macOS of Linux heb je geen extra Python-pakketten nodig. Laat deze computer op hetzelfde vertrouwde thuisnetwerk aan, zonder slaapstand.
+2. Start het bestand met Python. Op Windows kan dat vanuit de downloadmap met `py HA-Buitenmonitor.py`. Op Linux en macOS gebruik je `python3 HA-Buitenmonitor.py`. Vul het lokale IPv4-adres van de Home Assistant-host in. Je kunt ook het routeradres en het publieke HTTPS-basisadres invullen. Gebruik geen inloggegevens.
+3. Plak de getoonde privécode in **Instellingen → Apps → HA Crash Monitor → Configuratie → witness_pair**. Sla op en herstart alleen de app. Je hoeft geen heartbeat- of webhookadres in te vullen. Houd de code privé.
+4. Controleer of **Gekoppeld** verschijnt en de tijden veranderen. De eerste synchronisatie van een volle dag duurt langer. Controleer of pings ook werken als er geen storing is. Sommige apparaten beantwoorden geen ping. Alleen bij daadwerkelijk beantwoorden is de test bruikbaar.
+5. Stop de buitenmonitor desgewenst met Ctrl+C. Maak voor ontkoppeling het veld `witness_pair` leeg en herstart de app. Verwijder bij een uitgelekte code het lokale bestand `koppeling.txt` nadat je het programma hebt gestopt. Start opnieuw en koppel met de nieuwe code.
+
+Elke vijf seconden test de tweede computer de opgegeven router en de HA-host via ping, Observer via HTTP-poort 4357 op /ping, Home Assistant via HTTP-poort 8123 en optioneel het publieke HTTPS-adres. Een HTTP-antwoord van Observer bevestigt dat de webserver reageert. De status van Supervisor kun je afzonderlijk op de Observer-pagina bekijken. De controles loggen geen inhoud van websites. Tegen een bestaand basisniveau kun je deze verschillen onderzoeken.
+
+| Waarneming | Eerste controle |
+| --- | --- |
+| Observer antwoordt, lokaal Home Assistant niet | Core en lokale webserver |
+| Alleen de publieke controle faalt | Internet, DNS en tunnel |
+| Hostping werkt, beide lokale webcontroles falen | Diensten op de host en lokale filtering |
+| Router antwoordt, alle hostcontroles vallen uit | Scherm van de host, netwerkverbinding en voeding |
+| Levenssignaal komt binnen, bevestigde opslag blijft achter | Database, vrije ruimte en I/O |
+
+De tweede computer bewaart zeven dagen in `HA-Crash-Monitor/metingen.sqlite3` in je persoonlijke map. De app haalt na verbinding automatisch de laatste 24 uur terug, ook de periode waarin hij zelf uitviel. Dat gebeurt op de achtergrond. Maak de ZIP na synchronisatie. De oude losse controle via `diagnostics.py` blijft werken zonder deze koppeling.
+
+**Netwerk en privacy.** De app opent geen nieuwe poort op Home Assistant. Alleen de tweede computer luistert op zijn lokale IPv4-adres op TCP 48571. Beperk eventuele firewalltoegang tot het lokale HA-adres. Gebruik geen port forwarding. Gebruik stabiele lokale adressen, dezelfde HA-host per opslagmap en gesynchroniseerde klokken. Bij meer dan een minuut klokverschil mislukt het koppelen. Alleen IPv4-adressen uit de privéreeksen 10/8, 172.16/12 en 192.168/16 worden geaccepteerd. De numerieke meetgegevens zijn ondertekend met HMAC-SHA256 en worden onversleuteld over het LAN verstuurd. De koppelcode, adressen, procesnamen en logregels gaan niet mee in het meetbericht. Gebruik dit uitsluitend op een vertrouwd netwerk.
+
+Je kunt de verbindingen vooraf één keer testen zonder luisterpoort of opslag met `python3 HA-Buitenmonitor.py --ha 192.168.1.20 --router 192.168.1.1 --once`. Vervang de voorbeeldadressen door je eigen adressen. Zonder `--once` blijft het programma actief. Gebruik eventueel `--public` met je eigen HTTPS-basisadres en `--folder` voor een eigen lokale opslagmap.
 
 ## Je schijven volgen
 
@@ -54,6 +92,8 @@ Het dashboard blijft de losse CSV, gebeurtenisrapporten en het uurarchief aanbie
 | `SAMENVATTING.txt` en `analyse.json` | Tijdstippen in Nederland, vergelijking van onderbrekingen, meetwaarden en mogelijke aanwijzingen |
 | `manifest.json` | Beschikbaarheid, opstart-ID, bron, aantal regels, beperkingen en eventueel overgeslagen detailrapporten |
 | `logs/sessie-0/` t/m `logs/sessie-5/` | Huidige en maximaal vijf voorgaande sessies met de beschikbare host-, kernel-, Core- en Supervisor-logs |
+| `bewaking.json`, `seconden.jsonl`, `geheugenbuffer.json` | Voortgang, opgeslagen secundemetingen en laatste geheugenbuffer. De buffer kan de opgeslagen reeks overlappen |
+| `buitenmonitor.csv`, `buitenmonitor.txt` | Onafhankelijke controles van de laatste 24 uur en uitleg. Zonder koppeling bevat de CSV alleen kolomnamen |
 | `metingen-24h.csv` en `grafiek-24h.json` | Individuele metingen en piekwaarden per tijdvak |
 | `processen-netwerk.jsonl` | Eén momentopname per vijf minuten plus de laatste meting voor de onderzochte onderbrekingen van die dag. Onder meer processen, containers, FFmpeg, add-ons en lokale en externe verbindingen |
 | `systeem.json` en `usb-opslag.json` | Laatste status, zichtbaarheidsproblemen, USB-apparaten, schijven, beschikbare SMART-waarden en opslagmeldingen |
@@ -77,11 +117,11 @@ Elke sessie heeft per bron ruimte voor de laatste 1.500 regels of 512 KiB, afhan
 
 Eén export tegelijk houdt het geheugengebruik beperkt. Detailrapporten hebben samen een leesbudget van 80 MiB uitgepakt en een tijdsbudget van 22 seconden, met maximaal 12 MiB per rapport. Herstarts krijgen voorrang. Het overzicht blijft beschikbaar als een detailrapport te groot, beschadigd of overgeslagen is. De ZIP staat uitsluitend tijdens de download in het geheugen.
 
-## Bijwerken naar 0.4.2
+## Bijwerken naar 0.5.0
 
-Werk de bestaande app bij via Home Assistant. Maak vooraf een back-up en bewaar die buiten de host. Laat de app geïnstalleerd. De slug, bestaande opties, historie in `/data/monitor.sqlite3` en de instelling voor automatische updates blijven behouden. De monitor voegt tabellen voor SMART-metingen en beginstanden toe. Eerder ontbrekende metingen kunnen niet worden teruggehaald. Vanaf versie 0.4.1 zijn geen extra rechten nodig voor deze update.
+Werk de bestaande app bij via Home Assistant. Maak vooraf een back-up en bewaar die buiten de host. Laat de app geïnstalleerd. De slug, bestaande opties, historie in `/data/monitor.sqlite3` en de instelling voor automatische updates blijven behouden. De monitor voegt een aparte tabel voor secundemetingen toe. Eerder ontbrekende metingen kunnen niet worden teruggehaald. Vanaf versie 0.4.1 zijn geen extra rechten nodig voor deze update.
 
-In versie 0.4.1 kon de externe bewaking bij een actuele meting de fout `external: NameError` geven. Deze fout is hersteld. De heartbeat controleert de leeftijd van de laatste meting alleen als je een heartbeat-adres hebt opgegeven.
+In versie 0.4.1 kon de externe bewaking bij een actuele meting de fout `external: NameError` geven. Deze fout is hersteld. Versie 0.5.0 controleert bij een ingestelde heartbeat ook de opslagbevestiging.
 
 ### Toegang tot de schijfdienst
 

@@ -1,3 +1,11 @@
+# 0.5.0
+
+- Zie in Live bewaking wanneer de laatste meting is verzameld en wanneer SQLite de opslag heeft bevestigd. Een mislukte of achterstallige opslag onderbreekt de ingestelde HTTPS-heartbeat.
+- Bekijk secundemetingen, openstaande schijfopdrachten, herhaald wachtende processen, vertraagde achtergrondtaken en live kernelmeldingen. Bij de normale opslagronde bewaart de app ook de secundemetingen.
+- Download de optionele buitenmonitor voor een tweede computer. Koppel die via `witness_pair` voor onafhankelijke controles om de vijf seconden en automatische synchronisatie van de laatste dag.
+- Vergelijk eerdere onderbrekingen en download de lokale en onafhankelijke metingen in dezelfde diagnose-ZIP.
+- Behoud de bestaande installatie, database, opties en rechten. Er is geen automatische herstart van de host of Core toegevoegd.
+
 # 0.4.2
 
 - Herstel de fout `external: NameError` bij externe bewaking. Heartbeat en externe meldingen blijven optioneel.

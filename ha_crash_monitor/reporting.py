@@ -12,11 +12,13 @@ import analysis
 import logbook
 import smart
 import trends
+import watch
+import witness
 
 MIB = 1024 * 1024
 REPORT_LIMIT = 12 * MIB
 REPORT_BUDGET = 80 * MIB
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 
 
 def encode(value):
@@ -44,7 +46,7 @@ def smart_text(row, historical=False):
     return logbook.clean_line(" · ".join(fields))
 
 
-def summary(result, snapshots, issues, health, series):
+def summary(result, snapshots, issues, health, series, progress=None):
     lines = [
         f"HA Crash Monitor {VERSION}  |  {analysis.local(result['ts'])}",
         "Tijden in Europe/Amsterdam. Meetbestanden gebruiken Unix-tijd in seconden.",
@@ -56,6 +58,24 @@ def summary(result, snapshots, issues, health, series):
     if result["active_since"]:
         lines.append("Laatste meting verouderd: " + analysis.local(result["active_since"]))
     lines.extend(["", *result["patterns"]])
+    if progress:
+        def stamp(value):
+            return analysis.local(value) if value else "onbekend"
+        state = progress["write_state"]
+        outside = progress["witness"]
+        lines.extend(["", "BEWAKING BIJ EXPORT",
+                      "Laatste volledige meting  " + stamp(progress["measured_ts"]),
+                      "Laatste bevestigde opslag  " + stamp(progress["committed_at"]),
+                      "Bijbehorende meting  " + stamp(progress["committed_sample_ts"]),
+                      "Schrijfstatus  " + watch.LABELS.get(state,"Bevestigd" if state=="ok" else "Nog geen bevestiging"),
+                      f"Mislukte of overgeslagen opslagrondes sinds appstart  {progress['failed_writes']}",
+                      f"Niet opgeslagen secundemetingen buiten de geheugenbuffer  {progress['dropped']}",
+                      "Tweede apparaat  " + outside["state"] + " · laatste contact " + stamp(outside["last"]),
+                      "Zie bewaking.json, seconden.jsonl en buitenmonitor.csv voor de waarnemingen.",
+                      "De laatste seconden in het geheugen kunnen bij een harde stop verloren gaan."])
+        for worker,values in progress["workers"].items():
+            if values["state"] == "late":
+                lines.append(f"{watch.WORKERS[worker]} liep {values['age_s']} seconden achter.")
     lines.extend(["", "SMART BIJ EXPORT", "Zie smart.json voor de uitleesmethoden en controles van de laatste 24 uur."])
     for row in health.get("smart_drives") or [health.get("smart", {})]:
         lines.append(smart_text(row))
@@ -94,6 +114,26 @@ def summary(result, snapshots, issues, health, series):
                       f"Vooraf: {item['count']} metingen vanaf {analysis.local(item['window_start'])}"])
         if position is not None:
             lines.append(f"Logmap vooraf   logs/sessie-{-position}/ (indien beschikbaar)")
+        if item.get("fast"):
+            fast = item["fast"]
+            lines.append(f"Secundemetingen rond de onderbreking  {fast['count']} · laatste {analysis.local(fast['last_ts'])}")
+            if fast["max_stalled_s"] is not None:
+                lines.append(f"Langste reeks met openstaande I/O zonder voltooiing  {fast['max_stalled_s']} s")
+            if fast["workers"]:
+                lines.append("Vertraagde onderdelen  " + ", ".join(watch.WORKERS.get(k,k) for k in fast["workers"]))
+        else:
+            lines.append("Geen secundemetingen rond deze onderbreking.")
+        for task in item.get("blocked_processes",[]):
+            lines.append(f"Wachtstand D · {logbook.clean_line(task['name'])} · {'TID' if task.get('thread') else 'PID'} {task['pid']} · "
+                         f"waargenomen over {task['observed_s']} s · {task.get('wait') or 'wachtpunt onbekend'}")
+        outside = item.get("witness")
+        if outside:
+            lines.append(f"Tweede apparaat · {outside['count']} controles van {analysis.local(outside['first'])} "
+                         f"tot {analysis.local(outside['last'])}")
+            for label,info in outside["observations"].items():
+                lines.append(f"  {label} · {info['count']}× · eerste {analysis.local(info['first'])} · laatste {analysis.local(info['last'])}")
+        else:
+            lines.append("Geen onafhankelijke controle beschikbaar voor dit meetgat.")
         for row in item["smart_before"]:
             lines.append("SMART vóór onderbreking · " + smart_text(row, historical=True))
         lines.extend("SMART-vergelijking · " + note for note in item["smart_notes"])
@@ -148,7 +188,7 @@ def add_timeline(archive, store, since, now, incidents):
     """Five-minute snapshots plus the final observation before each gap. Stream one sample at a time."""
     fields = ("ts", "boot_id", "host_pid_visible", "process_count", "unread_processes",
               "top", "top_cpu", "ffmpeg", "containers", "resources", "connectivity",
-              "storage_health", "disks", "oom_kill")
+              "storage_health", "disks", "oom_kill", "blocked_processes")
     with store.connect() as db:
         ids = set(db.execute("SELECT max(id) FROM samples WHERE ts BETWEEN ? AND ? GROUP BY ts/300",
                              (since, now)).fetchall())
@@ -174,6 +214,7 @@ def add_reports(archive, store, events, now):
     primary = {"host_reboot", "monitor_interrupted"}
     restarts = [e for e in events if e["kind"] in primary]
     others = [e for e in events if e["kind"] not in primary and e["ts"] >= now - analysis.DAY]
+    others.sort(key=lambda e: e["kind"]=="usb_connect")
     ordered = restarts[:6] + [e for e in restarts[6:] if e["ts"] >= now - analysis.DAY] + others
     omitted = []
     remaining = REPORT_BUDGET
@@ -219,6 +260,42 @@ def add_logs(archive, book, snapshots, issues):
                 issues.append(f"Sessie {session['offset']} / {source} kon niet worden gelezen.")
 
 
+def add_monitoring(archive, m, current, now, outside, issues):
+    progress = current["watch"]
+    archive.writestr("bewaking.json", encode(progress))
+    count = 0
+    with archive.open("seconden.jsonl","w") as stream:
+        with m.store.connect() as db:
+            for row in watch.history(db,now-min(7,m.days)*analysis.DAY,now):
+                if row.get("issue") and "Een reeks secundemetingen is onleesbaar." not in issues:
+                    issues.append("Een reeks secundemetingen is onleesbaar.")
+                stream.write(encode(row)+b"\n")
+                count += 1
+    # The in-memory tail can overlap batches. Never silently present it as durable data.
+    archive.writestr("geheugenbuffer.json",encode(m.watch.recent()))
+    with archive.open("buitenmonitor.csv","w") as stream:
+        with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as out:
+            writer = csv.writer(out,delimiter=";")
+            writer.writerow([*witness.FIELDS,"observatie"])
+            for row in outside:
+                writer.writerow([*row,witness.describe(row)])
+    archive.writestr("buitenmonitor.txt", (
+        "Tijden zijn Unix-seconden. Het tweede apparaat controleert elke 5 seconden.\n"
+        "router en host zijn pings. 1 betekent antwoord. observer, core en public zijn HTTP-statuscodes.\n"
+        "-1 betekent fout, -2 time-out. Leeg betekent onbekend of niet ingesteld.\n"
+        "received is het laatste contact op de tweede computer, sample de meettijd en commit de laatste bevestigde opslag.\n"
+        "write_ok is 1 bij bevestigde opslag en 0 bij problemen. Controleer altijd de ouderdom van received.\n"
+        "fast is de laatste secundemeting. blocked en stalled_s tonen pieken over de laatste vijf punten.\n"
+        "kernel telt punten met een recente melding. late telt vertraagde onderdelen. ram_kib is beschikbaar geheugen.\n"
+        "Een mislukte ping of een ontbrekend signaal bewijst geen vastloper. Controleer ook de klokken.\n"
+    ))
+    if progress["witness"]["syncing"]:
+        issues.append("De buitenmonitor is nog aan het synchroniseren. Een deel van de historie ontbreekt.")
+    if progress["witness"]["state"] not in ("disabled","linked"):
+        issues.append("Geen actuele onafhankelijke meting. Controleer de buitenmonitor.")
+    return count
+
+
 class Reports:
     def __init__(self, monitor):
         self.monitor = monitor
@@ -227,11 +304,12 @@ class Reports:
         self.previous = None
         self.last = None
 
-    def analyze(self, now, fresh=False):
+    def analyze(self, now, fresh=False, outside=None):
         with self.analysis_lock:
             if fresh or not self.previous or not 0 <= now - self.previous["ts"] < 60:
                 m = self.monitor
-                self.previous = analysis.analyze(m.store, now, m.interval, m.days, m.options)
+                self.previous = analysis.analyze(m.store, now, m.interval, m.days, m.options,
+                                                 m.witness.history(now) if outside is None else outside)
             return self.previous
 
     def status(self):
@@ -240,7 +318,8 @@ class Reports:
 
     def build(self, now):
         m = self.monitor
-        result = self.analyze(now, fresh=True)
+        outside = m.witness.history(now)
+        result = self.analyze(now, fresh=True, outside=outside)
         snapshots = m.book.snapshot()
         current = m.status()
         health = current["storage_health"]
@@ -252,6 +331,7 @@ class Reports:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
             archive.writestr("analyse.json", encode(result))
+            fast_count = add_monitoring(archive,m,current,now,outside,issues)
             archive.writestr("systeem.json", encode(current))
             archive.writestr("gebeurtenissen.json", encode(events))
             archive.writestr("usb-opslag.json", encode({"hardware": current["storage_health"],
@@ -281,8 +361,9 @@ class Reports:
                 issues.append("Nog geen opgeslagen metingen.")
             if not current["journal_ok"]:
                 issues.append("Kernelcontrole via het lokale journal nog niet bevestigd.")
-            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues, health, series))
+            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues, health, series, current["watch"]))
             archive.writestr("manifest.json", encode({
+                "fast_records": fast_count, "witness_records": len(outside),
                 "version": VERSION, "ts": now, "local": analysis.local(now),
                 "logs": snapshots, "lines_per_source": logbook.TAIL_LINES,
                 "smart_records": len(history), "smart_omitted": health["smart_omitted"],

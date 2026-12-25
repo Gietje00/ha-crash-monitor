@@ -8,6 +8,8 @@ import zlib
 import advanced
 import logbook
 import trends
+import watch
+import witness
 from zoneinfo import ZoneInfo
 
 ZONE = ZoneInfo("Europe/Amsterdam")
@@ -16,6 +18,8 @@ WINDOW = 1800
 MAX_DETAILS = 12
 
 SIGNALS = {
+    **watch.LABELS,
+    "outside": "Afwijking gemeten door het tweede apparaat",
     "oom": "Geheugentekort gemeld door de kernel",
     "storage": "USB- of opslagmelding",
     "kernel": "Kernelwaarschuwing",
@@ -26,7 +30,7 @@ SIGNALS = {
     "ffmpeg": "FFmpeg boven de waarschuwinggrens",
     "network": "Verbindingsfouten gemeten",
 }
-STORAGE = {"usb_disconnect", "usb_reset", "usb_timeout", "uas_error", "filesystem_error",
+STORAGE = {"usb_power","usb_disconnect", "usb_reset", "usb_timeout", "uas_error", "filesystem_error",
            "disk_error", "disk_missing", "usb_speed_drop", "disk_readonly", "smart_failure", "smart_increase", "disk_latency"}
 METRICS = ("cpu_pct", "ram_pct", "ram_available", "swap_pct", "temperature_c", "memory_psi_avg10",
            "io_psi_avg10", "iowait_pct", "disk_busy_pct", "disk_read_await_ms", "disk_write_await_ms",
@@ -144,7 +148,23 @@ def detail(db, left, right, begin, options):
         signals.append("ffmpeg")
     if set(events) & {"cloudflare_failure", "connectivity_failure", "tunnel_warning"}:
         signals.append("network")
+    fast = watch.evidence(db, left, begin, prev_id, right, kind == "monitor")
+    tasks = {}
+    for sample in samples:
+        for task in sample.get("blocked_processes") or []:
+            if task["observed_s"] >= watch.STALL:
+                key = (task["pid"], task["start_ticks"])
+                if key not in tasks and len(tasks) < 12:
+                    tasks[key] = dict(task, ts=sample["ts"])
+    if fast:
+        signals.extend(fast["flags"])
+        for task in fast["threads"]:
+            if len(tasks) < 12:
+                tasks.setdefault((task["pid"],task["start_ticks"]),dict(task,thread=True))
+    if tasks and "blocked" not in signals:
+        signals.append("blocked")
     return {
+        "fast":fast, "blocked_processes":list(tasks.values()),
         "last_ts": left, "last_local": local(left), "first_ts": right, "first_local": local(right),
         "gap_s": right - left, "boot_ts": boot_at, "boot_local": local(boot_at) if boot_at else None,
         "type": kind, "label": LABELS[kind], "uptime_s": u1, "boot_before": prev_id, "boot_after": next_id,
@@ -156,7 +176,7 @@ def detail(db, left, right, begin, options):
     }
 
 
-def analyze(store, now, interval, days, options):
+def analyze(store, now, interval, days, options, outside=()):
     threshold = max(60, 3 * interval)
     start = now - min(days, 7) * DAY
     with store.connect() as db:
@@ -178,10 +198,26 @@ def analyze(store, now, interval, days, options):
                 item["smart_comparisons"] = pairs
                 item["smart_notes"] = [trends.comparison_text(pair) for pair in pairs] or [
                     "Geen vergelijkbare SMART-metingen rond deze onderbreking."]
+                remote = witness.compare(outside,left,(item["boot_ts"] or right)-1)
+                item["witness"] = remote
+                if remote:
+                    repeated = [f"{msg} ({v['count']}×)" for msg,v in remote["observations"].items()
+                                if v["count"] >= 2]
+                    if repeated:
+                        item["signals"].append("outside")
+                        item["observations"].extend(repeated)
                 incidents.append(item)
     repeated = Counter(signal for item in incidents for signal in item["signals"])
     patterns = [f"{SIGNALS[key]} bij {n} van {len(incidents)} onderbrekingen"
                 for key, n in repeated.most_common() if n >= 2]
+    details = Counter()
+    for gap in incidents:
+        details.update({t["name"] + " in wachtstand D" for t in gap["blocked_processes"]})
+        details.update({watch.WORKERS[k]+" liep achter" for k in (gap["fast"] or {}).get("workers",[])
+                        if k in watch.WORKERS})
+        details.update({msg for msg,v in (gap["witness"] or {}).get("observations",{}).items() if v["count"]>=2})
+    patterns.extend(f"{reason} bij {n} van {len(incidents)} onderbrekingen"
+                    for reason,n in details.most_common(10) if n>=2)
     if len(incidents) > 1 and all(not item["signals"] and item["count"] >= 3
                                   and {"ram_pct", "cpu_pct"} <= item["metrics"].keys() for item in incidents):
         patterns.append("Geen waarschuwingsgrens overschreden in de vergeleken meetvensters.")

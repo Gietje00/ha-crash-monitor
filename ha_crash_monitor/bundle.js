@@ -62,6 +62,16 @@
       }
       item.append(el('span', info.join(' · '), 'muted'));
       item.append(el('span', gap.observations.join(' · ') || 'Geen duidelijke aanwijzing in de metingen.'));
+      if (gap.fast) {
+        item.append(el('span',gap.fast.count+' secundemetingen · laatste '+stamp(gap.fast.last_ts),'muted'));
+        if (gap.fast.max_stalled_s > 0) item.append(el('span','I/O zonder voortgang tot '+gap.fast.max_stalled_s+' s'));
+      }
+      if (gap.witness) {
+        item.append(el('span',gap.witness.count+' onafhankelijke controles','comparison-title'));
+        for (const [msg,info] of Object.entries(gap.witness.observations)) {
+          item.append(el('span',stamp(info.first)+' · '+msg+' ('+info.count+'×)','muted'));
+        }
+      }
       if (gap.smart_notes?.length) {
         item.append(el('span','SMART vóór en na de onderbreking','comparison-title'));
         for (const note of gap.smart_notes) item.append(el('span',note,'muted'));
