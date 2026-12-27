@@ -1,3 +1,11 @@
+# 0.5.1
+
+- Bij een beschadigde SQLite-database bewaart de monitor het origineel en probeert hij leesbare metingen, logboeken, SMART-historie en rapporten in een gecontroleerde nieuwe database onder te brengen. Herstel kan onvolledig zijn.
+- De app controleert de database bij de start en dagelijks. De herstelmelding, SQLite-versie en aantallen staan in het dashboard en de diagnose-ZIP. De app voert schrijfacties en checkpoints na elkaar uit.
+- Bij een mislukte herstelpoging blijft live bewaking beschikbaar zonder opslag te bevestigen. Maak vooraf een externe back-up en controleer na de update of **Opslag bevestigd** doorloopt.
+- Onder **Geheugen & beveiliging** zie je de bezette sleuven, beschikbare modulegegevens en bruikbaar RAM. Hiervoor vraagt de app alleen-lezen toegang tot de udev-database. Je vindt de uitkomsten ook in het app-log en in de ZIP.
+- De app behoudt de bestaande slug en opties. Bewaarde originelen vallen buiten het opslagbudget van de actieve database.
+
 # 0.5.0
 
 - Zie in Live bewaking wanneer de laatste meting is verzameld en wanneer SQLite de opslag heeft bevestigd. Een mislukte of achterstallige opslag onderbreekt de ingestelde HTTPS-heartbeat.

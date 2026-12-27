@@ -1,5 +1,4 @@
 """Read-only host monitor. No process command lines leave the sampler."""
-from contextlib import contextmanager, closing
 import csv
 import gzip
 import hashlib
@@ -23,6 +22,8 @@ import diagnostics as diag
 import advanced as adv
 import logbook
 import reporting
+import recovery
+import memory_info
 import smart
 import trends
 import watch
@@ -174,31 +175,27 @@ class Sampler:
         s['process_age_s']=0
         return s
 
-class Store:
+class Store(recovery.Database):
     def __init__(self, path, max_mib=1024, reserve_mib=2048, archive_days=90):
-        self.path = str(path)
         self.on_event = None
         self.max_mib=max_mib; self.reserve_mib=reserve_mib; self.archive_days=archive_days
-        with self.connect() as c:
-            c.execute('PRAGMA journal_mode=WAL')
-            c.executescript('''CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
-            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE, report BLOB NOT NULL);
-            CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
-            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS archive(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS hourly(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS smart_history(
-                ts INTEGER NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(ts,device));''')
-            c.executescript(logbook.SCHEMA)
-            c.executescript(trends.SCHEMA)
-            c.executescript(watch.SCHEMA)
-    @contextmanager
-    def connect(self):
-        with closing(sqlite3.connect(self.path, timeout=5)) as c:
-            self._configure(c)
-            with c:
-                yield c
+        self.open_database(path)
+
+    @staticmethod
+    def _schema(c):
+        c.executescript('''CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
+        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE, report BLOB NOT NULL);
+        CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS archive(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS hourly(hour INTEGER PRIMARY KEY, count INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS smart_history(
+            ts INTEGER NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(ts,device));''')
+        c.executescript(logbook.SCHEMA)
+        c.executescript(trends.SCHEMA)
+        c.executescript(watch.SCHEMA)
+
     def _configure(self, c):
         c.execute('PRAGMA busy_timeout=5000')
         c.execute('PRAGMA synchronous=FULL')
@@ -209,7 +206,18 @@ class Store:
     def get(self,key,default=None):
         with self.connect() as c:
             row=c.execute('SELECT value FROM meta WHERE key=?',(key,)).fetchone()
-        return json.loads(row[0]) if row else default
+        if not row:
+            return default
+        try:
+            value = recovery.decode(row[0])
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+            raise recovery.InvalidRecord() from exc
+        if key in ("smart_ambiguous", "log_sessions") and (
+                not isinstance(value, list) or not all(isinstance(item, str) for item in value)):
+            raise recovery.InvalidRecord()
+        if key == "journal_since" and type(value) is not int:
+            raise recovery.InvalidRecord()
+        return value
     def set(self,key,value):
         with self.connect() as c:
             c.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',(key,compact(value)))
@@ -223,9 +231,11 @@ class Store:
             archived=c.execute('SELECT COUNT(*) FROM archive').fetchone()[0]; hourly=c.execute('SELECT COUNT(*) FROM hourly').fetchone()[0]
         return {'physical_bytes':physical,'used_bytes':used,'max_bytes':self.max_mib*MIB,'free_bytes':shutil.disk_usage(Path(self.path).parent).free,'reserve_bytes':self.reserve_mib*MIB,'archive_hours':archived,'hourly_hours':hourly}
     def writable(self):
-        return shutil.disk_usage(Path(self.path).parent).free>self.reserve_mib*MIB
+        return self.temporary is None and shutil.disk_usage(self.base.parent).free > self.reserve_mib*MIB
     def sample(self,s,batch=None):
         with self.connect() as c:
+            if self.temporary is not None:
+                raise sqlite3.OperationalError("Persistente opslag gepauzeerd")
             c.execute('INSERT INTO samples(ts,payload) VALUES (?,?)',(s['ts'],compact(s)))
             if batch:
                 c.execute('INSERT INTO flight(ts,boot,payload) VALUES(?,?,?)',(s['ts'],s.get('boot_id'),batch))
@@ -289,6 +299,8 @@ class Store:
                 writer.writerow(row)
         return out.getvalue().encode()
     def event(self,ts,kind,detail,fingerprint,anchor=None):
+        if self.temporary is not None:
+            return False
         detail = logbook.redact(detail)
         anchor = ts if anchor is None else anchor
         with self.connect() as c:
@@ -358,7 +370,6 @@ class Monitor:
         self.resources=diag.Resources(); self.resource_status={}; self.tunnel_at=0; self.resource_at=0
         self.external=adv.External(options); self.store.on_event=self.external.enqueue
         self.storage_probe=adv.Storage(smart_device=options.get('smart_device',''))
-        self.drive_ids = trends.Identifiers(self.store, self.storage_probe.sys, read('/proc/sys/kernel/random/boot_id'))
         self.drive_aliases = {}
         self.storage_status={}; self.live_sample={}; self.guard=adv.Guard(options)
         self.last_oom=None; self.last_leak=0; self.last_smart_state={}
@@ -368,10 +379,19 @@ class Monitor:
         self.watch = watch.Watch(self.interval)
         self.witness = witness.Client(options.get("witness_pair"))
         self.fast_probe = watch.Probe()
+        self.memory = memory_info.inventory("", "", meminfo().get("ram_total"))
+        self.reports = reporting.Reports(self)
+        self.store.initialize(self._bind_history)
+
+    def _bind_history(self):
+        self.drive_ids = trends.Identifiers(self.store, self.storage_probe.sys, read('/proc/sys/kernel/random/boot_id'))
         self.book = logbook.LogBook(self.store, self.stop)
         self.book.progress = lambda: self.watch.pulse("logs")
-        self.reports = reporting.Reports(self)
+
     def startup(self):
+        self.store.initialize(self._startup)
+
+    def _startup(self):
         previous=self.store.latest(); boot=read('/proc/sys/kernel/random/boot_id')
         now=int(time.time()); clean=self.store.get('clean_stop',False)
         if previous and boot and previous.get('boot_id') and previous['boot_id']!=boot:
@@ -403,6 +423,10 @@ class Monitor:
             oom_key=f'oom-counter:{s.get("boot_id")}:{oom}'
             self.external.enqueue(s['ts'],'oom_counter',oom_key)
         try:
+            if self.store.temporary is not None:
+                self.errors["storage"]="Database niet beschikbaar. Alleen live bewaking is actief."
+                self.watch.failed()
+                return
             if not self.store.writable():
                 self.errors["storage"]="Vrije schijfruimte onder reserve. Opslag is gepauzeerd."
                 self.watch.failed("reserve")
@@ -478,6 +502,12 @@ class Monitor:
                 self.errors['network']=type(e).__name__; LOG.warning('Connectivity sampling failed: %s',type(e).__name__)
             self.stop.wait(30)
     def resource_loop(self):
+        try:
+            self.memory = memory_info.collect(self.book.current, meminfo().get("ram_total"))
+            for line in memory_info.describe(self.memory):
+                LOG.info("RAM %s", line)
+        except Exception as exc:
+            self.errors["ram"] = type(exc).__name__
         while not self.stop.is_set():
             self.watch.pulse("resources")
             if self.options.get('addon_diagnostics',True):
@@ -590,6 +620,14 @@ class Monitor:
                 self.watch.issue = type(exc).__name__
             self.stop.wait(max(0.1, 1 - (time.monotonic()-start)))
 
+    def database_loop(self):
+        # A long read must not occupy the sample thread or hold a write lock.
+        last = self.store.health.get("checked_at")
+        delay = recovery.CHECK_INTERVAL if last and self.store.health["check"] == "ok" else 60
+        while not self.stop.wait(delay):
+            self.store.check_database(self.stop)
+            delay = recovery.CHECK_INTERVAL
+
     def start_workers(self):
         jobs = {"sample":self.sample_loop, "journal":self.journal_loop, "network":self.network_loop,
                 "resources":self.resource_loop, "storage":self.storage_loop, "external":self.external_loop,
@@ -599,6 +637,7 @@ class Monitor:
         if self.witness.enabled:
             jobs["witness"] = lambda:self.witness.run(self.stop,self.watch)
         self.watch.arm(jobs)
+        jobs["database"] = self.database_loop
         workers = [threading.Thread(name=name,target=run,daemon=True) for name,run in jobs.items()]
         for t in workers:
             t.start()
@@ -607,7 +646,7 @@ class Monitor:
     def health(self):
         # This route must remain usable when SQLite is blocked.
         return dict(**self.watch.snapshot(), witness=self.witness.status(), labels=watch.WORKERS,
-                    flags=watch.LABELS, external=dict(self.external.status))
+                    flags=watch.LABELS, external=dict(self.external.status), database=self.store.health)
 
     def external_loop(self):
         while not self.stop.is_set():
@@ -664,7 +703,7 @@ class Monitor:
             self.stop.wait(30)
     def status(self):
         s=self.store.latest()
-        return {'watch':self.health(),'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':reporting.VERSION,'effective_interval':self.effective_interval,'storage_health':self.storage_snapshot(),'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
+        return {'watch':self.health(),'database':self.store.health,'memory':self.memory,'sample':s,'journal_ok':self.journal_ok,'errors':dict(self.errors),'interval':self.interval,'retention_days':self.days,'stale':not s or time.time()-s['ts']>self.interval*3,'version':reporting.VERSION,'effective_interval':self.effective_interval,'storage_health':self.storage_snapshot(),'external':dict(self.external.status),'guard':self.guard.status,'connectivity':self.network_status,'storage':self.store.storage(),'resources':self.resource_status}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -759,6 +798,8 @@ def main():
     finally:
         monitor.stop.set(); server.server_close()
         for t in workers: t.join(timeout=15)
-        if all(not t.is_alive() for t in workers): monitor.store.set('clean_stop',True)
+        if all(not t.is_alive() for t in workers) and monitor.store.temporary is None:
+            monitor.store.set('clean_stop',True)
+        monitor.store.close()
 
 if __name__=='__main__': main()

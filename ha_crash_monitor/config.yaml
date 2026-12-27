@@ -1,5 +1,5 @@
 name: HA Crash Monitor
-version: '0.5.0'
+version: '0.5.1'
 slug: ha_crash_monitor
 description: Host monitoring, automatic log collection and one-click ZIP diagnostics
 arch:
@@ -15,6 +15,7 @@ panel_title: Crash Monitor
 host_pid: true
 host_dbus: true
 journald: true
+udev: true
 hassio_api: true
 hassio_role: manager
 homeassistant_api: true

@@ -80,3 +80,7 @@
 #watch-workers { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr)); gap:6px 16px; margin-top:12px; }
 #watch-workers div { display:flex; justify-content:space-between; gap:4px; padding:6px 9px; font-size:13px; background:var(--bg); }
 @media(max-width:760px){#pulse-grid {grid-template-columns:repeat(2,minmax(0,1fr));} .pulse-card {padding:8px}}
+
+#ram-info p, #db-info p { margin: 6px 0; }
+#ram-modules, #db-info, #db-label, #db-alert { overflow-wrap: anywhere; }
+#db-alert:not([hidden]) { border-left: 4px solid var(--warn); }

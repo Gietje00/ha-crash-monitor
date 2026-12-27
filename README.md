@@ -1,6 +1,37 @@
-# HA Crash Monitor · 0.5.0
+# HA Crash Monitor · 0.5.1
 
 De monitor verzamelt op Home Assistant OS (amd64 en arm64) metingen en logboeken, ook als Core niet bereikbaar is. Je opent het dashboard via Home Assistant Ingress. Bij een blokkade van de hele host stopt ook de monitor.
+
+## Na een databasefout
+
+Werk de bestaande app bij. Laat de app geïnstalleerd en bewaar eerst een back-up met appgegevens op een andere computer. Controleer na de update of **Opslag bevestigd** blijft doorlopen. Onder **Verbindingen & opslag** zie je de SQLite-versie, de laatste controle, het actieve bestand en hoeveel gegevens de app heeft overgenomen.
+
+- De app leest bij het starten eerst de laatste meting en controleert de structuur met SQLite `quick_check`. De opstartcontrole krijgt zes seconden rekentijd. Als de controle dan nog loopt, probeert de app het na een minuut opnieuw op de achtergrond. Daarna volgt dagelijks een controle met een tijdslimiet van twee minuten. Een afgebroken controle geeft een waarschuwing en start geen herstel.
+- Bij vastgestelde corruptie of onleesbare opstartgegevens bewaart de app de oude database met de bijbehorende bestanden op de oorspronkelijke plek. De app probeert leesbare rijen over te nemen in een nieuwe database met een schoon schema. Een beschadigde pagina kan ontbreken, ook als het aantal overgeslagen ongeldige records nul is. Overgenomen gegevens kunnen onjuist zijn. Een gat in de herstelde historie kan ook door het gegevensverlies komen.
+- De app geeft het uitlezen van oude records maximaal 30 seconden. Nieuwe metingen krijgen voorrang op verdere herstelpogingen. De app houdt rekening met de beschikbare ruimte en de ingestelde reserve. Na een geslaagde SQLite-integriteitscontrole activeert hij de nieuwe map in één stap. Bij de volgende start gebruikt hij direct de laatst geactiveerde map. Na een tweede beschadiging binnen dezelfde sessie pauzeert de opslag.
+- De eerste database staat in `/data/monitor.sqlite3`. De eerste opvolger staat in `/data/monitor.sqlite3.herstel-000001/monitor.sqlite3`. De opslaglimiet geldt per actieve database. Bewaarde originelen nemen extra ruimte in en worden nooit automatisch verwijderd. Ze blijven in de appgegevens en gaan niet mee in de diagnose-ZIP. Neem bij een back-up alle appgegevens mee. Een oudere versie kent de nieuwe mappen niet.
+- Bij te weinig ruimte voor herstel of een onbereikbare database bij het starten blijft de live bewaking beschikbaar. De monitor bevestigt geen nieuwe opslag en verstuurt geen positieve heartbeat. Controleer de vrije ruimte, de externe back-up en eventuele schijffouten. Herstart daarna alleen de app. De monitor behandelt een volle, vergrendelde of alleen-lezen database als een opslagprobleem.
+- Schrijfacties en checkpoints op de actieve database worden na elkaar uitgevoerd. De aparte achtergrondcontrole leest alleen. Dit vermijdt gelijktijdige schrijvers bij oudere SQLite-versies. De controle kan de oorzaak van een beschadiging niet vaststellen.
+
+## Geheugenbankjes controleren
+
+Open **Uitgebreide diagnostiek → Geheugen & beveiliging → Geheugensleuven**. De kaart toont het aantal bezette sleuven, de som van bekende capaciteiten als alle sleuven zijn uitgelezen, het geheugen bij het starten en het bruikbare RAM van Linux. Bij een groot verschil verschijnt een waarschuwing. De firmware kan een bezette sleuf melden zonder de capaciteit te kennen. Controleer bij twijfel de grootte per sleuf in het BIOS.
+
+De app krijgt via `udev: true` alleen-lezen toegang tot de hardwaredatabase van de host. Hij leest voor deze kaart alleen de DMI-eigenschappen van het geheugen en de relevante kernelregels uit de huidige opstartsessie. De kaart toont waar beschikbaar de locatie, grootte, fabrikant, het typenummer, geheugentype en de snelheid. De inventaris laat serienummers en asset-tags weg. Ontbrekende gegevens blijven onbekend.
+
+Je kunt de RAM-regels na een appstart ook in **Terminal & SSH** opvragen. De eerste regel zoekt de lokale naam van de geïnstalleerde app.
+
+```sh
+slug=$(ha apps | awk '/slug: .*ha_crash_monitor$/ {print $NF; exit}')
+[ -n "$slug" ] && ha apps logs "$slug" --lines 500 | grep 'RAM '
+```
+
+Dit werkt ook zonder app voor zover het huidige kernellog de bezetting en het opstartgeheugen nog bevat.
+
+```sh
+ha host logs --boot 0 --identifier kernel --lines 10000 | grep -Ei 'Memory slots populated|Memory: [0-9]+K/'
+free -h
+```
 
 ## Wat je bij een vastloper kunt zien
 
@@ -96,6 +127,8 @@ Het dashboard blijft de losse CSV, gebeurtenisrapporten en het uurarchief aanbie
 | `buitenmonitor.csv`, `buitenmonitor.txt` | Onafhankelijke controles van de laatste 24 uur en uitleg. Zonder koppeling bevat de CSV alleen kolomnamen |
 | `metingen-24h.csv` en `grafiek-24h.json` | Individuele metingen en piekwaarden per tijdvak |
 | `processen-netwerk.jsonl` | Eén momentopname per vijf minuten plus de laatste meting voor de onderzochte onderbrekingen van die dag. Onder meer processen, containers, FFmpeg, add-ons en lokale en externe verbindingen |
+| `database.json` | Actieve database, SQLite-versie, controlestatus en eventueel herstelverslag met aantallen en beperkingen |
+| `werkgeheugen.json` | Bezetting, modulegegevens en vergelijking met het geheugen dat Linux ziet |
 | `systeem.json` en `usb-opslag.json` | Laatste status, zichtbaarheidsproblemen, USB-apparaten, schijven, beschikbare SMART-waarden en opslagmeldingen |
 | `smart.json` | Actuele status, geselecteerde modus, meettijd, uitleesmethode, meldingen per poging en de controles van de afgelopen 24 uur met maximaal 1.024 records |
 | `smart-trends.json` en `smart-metingen.csv` | Meetreeks per schijf, met beginstanden en veranderingen in JSON. In de CSV blijven ontbrekende meetwaarden leeg. Vergelijkingen rond meetgaten staan in `analyse.json` en `SAMENVATTING.txt`. |
@@ -117,11 +150,9 @@ Elke sessie heeft per bron ruimte voor de laatste 1.500 regels of 512 KiB, afhan
 
 Eén export tegelijk houdt het geheugengebruik beperkt. Detailrapporten hebben samen een leesbudget van 80 MiB uitgepakt en een tijdsbudget van 22 seconden, met maximaal 12 MiB per rapport. Herstarts krijgen voorrang. Het overzicht blijft beschikbaar als een detailrapport te groot, beschadigd of overgeslagen is. De ZIP staat uitsluitend tijdens de download in het geheugen.
 
-## Bijwerken naar 0.5.0
+## Bijwerken naar 0.5.1
 
-Werk de bestaande app bij via Home Assistant. Maak vooraf een back-up en bewaar die buiten de host. Laat de app geïnstalleerd. De slug, bestaande opties, historie in `/data/monitor.sqlite3` en de instelling voor automatische updates blijven behouden. De monitor voegt een aparte tabel voor secundemetingen toe. Eerder ontbrekende metingen kunnen niet worden teruggehaald. Vanaf versie 0.4.1 zijn geen extra rechten nodig voor deze update.
-
-In versie 0.4.1 kon de externe bewaking bij een actuele meting de fout `external: NameError` geven. Deze fout is hersteld. Versie 0.5.0 controleert bij een ingestelde heartbeat ook de opslagbevestiging.
+Maak vooraf een externe back-up. Open **Instellingen → Apps → HA Crash Monitor** en werk de bestaande installatie bij. De slug, bestaande opties en instelling voor automatische updates blijven behouden. Een gezonde database blijft in gebruik. Controleer de nieuwe alleen-lezen toegang tot de udev-database en de status van de metingen.
 
 ### Toegang tot de schijfdienst
 
@@ -141,7 +172,7 @@ Klik op de blauwe tegel, bevestig het toevoegen van de repository en kies daarna
 
 1. Voeg de publieke GitHub-repository toe in Instellingen → Apps (of Add-ons) → App-/add-onwinkel → ⋮ → Repositories.
 2. Installeer HA Crash Monitor. Er wordt lokaal een containerimage gebouwd; doe dit bij voorkeur als er voldoende geheugen beschikbaar is. Er is geen vooraf gebouwd image in versie 0.1.0.
-3. Schakel **alleen voor deze app** de beveiligde modus uit (Protection mode). Dit is nodig voor `host_pid: true`. Laat deze aan als je de extra toegang niet accepteert; het dashboard zal melden dat de hostprocessen niet zichtbaar zijn. Er zijn geen Docker-socket, full_access, externe poorten of herstelacties ingesteld. De bestaande Supervisor-rechten staan hieronder beschreven.
+3. Schakel **alleen voor deze app** de beveiligde modus uit (Protection mode). Dit is nodig voor `host_pid: true`. Laat deze aan als je de extra toegang niet accepteert; het dashboard zal melden dat de hostprocessen niet zichtbaar zijn. De app vraagt geen Docker-socket, volledige hardwaretoegang of externe poorten aan. De bestaande Supervisor-rechten staan hieronder beschreven.
 4. Zet Starten bij opstarten aan en start de app. Open Web UI, eventueel via Zijbalk. Controleer of hostprocessen en hostjournal beschikbaar zijn.
 5. Open na installatie de Web UI en test de volledige ZIP-download. Controleer in het manifest welke logbronnen beschikbaar zijn.
 
@@ -157,7 +188,7 @@ Klik op de blauwe tegel, bevestig het toevoegen van de repository en kies daarna
 - Top 12 processen op RSS; FFmpeg apart (maximaal 16 individuele regels, totaal voor alle zichtbare FFmpeg-processen). CPU per proces: 100% = één volledige CPU-kern. RSS kan gedeelde pagina's dubbel tellen. Namen van bekende diensten zijn lokale heuristieken; commandoregels worden nooit geëxporteerd. De container-ID wordt alleen getoond als deze uit `/proc/<pid>/cgroup` afleidbaar is. Dit is geen exacte koppeling aan een camera of integratie.
 - Hostjournal wordt iedere 30 seconden bevraagd; eerste keer tot zeven dagen terug, maximaal 2.000 relevante regels per journald-directory per scan. Kernelmeldingen over OOM, vastlopende taken, opslag en temperatuur worden als gebeurtenissen opgeslagen. Oude journalrecords kunnen geen eerdere meetgegevens terughalen. De zichtbaarheid is afhankelijk van de host en logretentie.
 - Bij een waarschuwing of crashindicatie wordt een gecomprimeerd rapport vastgelegd met maximaal 30 minuten voorafgaande metingen (maximaal 400 samples). Een gewijzigde boot-ID wordt als herstart geregistreerd; een niet-afgesloten monitor bij dezelfde boot als onderbreking. Een geplande of handmatige herstart is niet automatisch een crash. Bij een herstart eindigt het meetvenster bij de laatste beschikbare meting, niet noodzakelijk het precieze moment van de crash.
-- Maximaal 1000 gebeurtenissen met hun bijbehorende rapporten (150 zichtbaar in het dashboard). Data staat in `/data/monitor.sqlite3`, blijft behouden bij normale updates en herstarts. Maak ook een app-back-up. Verwijderen van de app inclusief data wist de historie. Bij een harde stroomonderbreking kan de laatste meting ontbreken.
+- Maximaal 1000 gebeurtenissen met hun bijbehorende rapporten (150 zichtbaar in het dashboard). Data staat in de actieve database in `/data` en blijft behouden bij normale updates en herstarts. Maak ook een app-back-up. Verwijderen van de app inclusief data wist de historie. Bij een harde stroomonderbreking kan de laatste meting ontbreken.
 - Temperatuur is de hoogste zichtbare Linux thermal zone (geen garantie dat dit de CPU is). Schijf toont het gebruik van `/data`. SMART staat apart onder **USB & opslag**.
 - Er zijn geen automatische herstarts of wijzigingen aan andere integraties. De bestaande optionele FFmpeg-beveiliging staat standaard uit. Het dashboard bevat uitsluitend GET-routes en is alleen bereikbaar via het Supervisor Ingress-IP. De app vereist wel host-PID-toegang voor procesdiagnostiek; dat vergroot de impact van een eventuele kwetsbaarheid.
 

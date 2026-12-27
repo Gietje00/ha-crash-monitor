@@ -18,7 +18,7 @@ import witness
 MIB = 1024 * 1024
 REPORT_LIMIT = 12 * MIB
 REPORT_BUDGET = 80 * MIB
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 
 def encode(value):
@@ -46,7 +46,7 @@ def smart_text(row, historical=False):
     return logbook.clean_line(" · ".join(fields))
 
 
-def summary(result, snapshots, issues, health, series, progress=None):
+def summary(result, snapshots, issues, health, series, progress=None, memory=None):
     lines = [
         f"HA Crash Monitor {VERSION}  |  {analysis.local(result['ts'])}",
         "Tijden in Europe/Amsterdam. Meetbestanden gebruiken Unix-tijd in seconden.",
@@ -61,6 +61,28 @@ def summary(result, snapshots, issues, health, series, progress=None):
     if progress:
         def stamp(value):
             return analysis.local(value) if value else "onbekend"
+        database = progress.get("database", {})
+        if database:
+            lines.extend(["", "DATABASE", "SQLite " + database["sqlite"],
+                          "Laatste controle  " + stamp(database.get("checked_at")) + " · " + database["check"],
+                          "Zie database.json voor het actieve bestand en de eventuele herstelgegevens."])
+            report = database.get("recovery")
+            if report:
+                lines.extend(["Nieuwe database in gebruik sinds " + stamp(report["ts"]),
+                              f"Overgenomen metingen  {report['copied'].get('samples', 0)}",
+                              f"Overgenomen gebeurtenissen  {report['copied'].get('events', 0)}",
+                              "Het beschadigde origineel is bewaard. Controleer de externe back-up."])
+        if memory:
+            def gib(amount):
+                return f"{amount / 2**30:.2f} GiB" if amount is not None else "onbekend"
+            def count(key):
+                return memory[key] if memory[key] is not None else "?"
+            lines.extend(["", "WERKGEHEUGEN",
+                          f"Bezette sleuven volgens firmware  {count('populated')}/{count('slots')}",
+                          "Som van de modules  " + gib(memory["module_bytes"]),
+                          "Geheugen bij opstarten  " + gib(memory["boot_bytes"]),
+                          "Bruikbaar in Linux  " + gib(memory["usable_bytes"]),
+                          "Zie werkgeheugen.json voor de beschikbare modulegegevens.", *memory["warnings"]])
         state = progress["write_state"]
         outside = progress["witness"]
         lines.extend(["", "BEWAKING BIJ EXPORT",
@@ -331,6 +353,15 @@ class Reports:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
             archive.writestr("analyse.json", encode(result))
+            db = current["database"]
+            archive.writestr("database.json", encode(db))
+            archive.writestr("werkgeheugen.json", encode(current["memory"]))
+            if db["state"] == "paused":
+                issues.append("Databaseopslag gepauzeerd. Er zijn geen nieuwe metingen opgeslagen.")
+            if db.get("recovery"):
+                issues.append("Na databaseherstel kan historie ontbreken. Een meetgat kan hierdoor zijn ontstaan.")
+            if db["check"] == "incomplete":
+                issues.append("De laatste databasecontrole kon niet worden afgerond.")
             fast_count = add_monitoring(archive,m,current,now,outside,issues)
             archive.writestr("systeem.json", encode(current))
             archive.writestr("gebeurtenissen.json", encode(events))
@@ -361,7 +392,8 @@ class Reports:
                 issues.append("Nog geen opgeslagen metingen.")
             if not current["journal_ok"]:
                 issues.append("Kernelcontrole via het lokale journal nog niet bevestigd.")
-            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues, health, series, current["watch"]))
+            archive.writestr("SAMENVATTING.txt", summary(result, snapshots, issues, health, series,
+                                                        current["watch"], current["memory"]))
             archive.writestr("manifest.json", encode({
                 "fast_records": fast_count, "witness_records": len(outside),
                 "version": VERSION, "ts": now, "local": analysis.local(now),

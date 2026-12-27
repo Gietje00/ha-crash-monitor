@@ -1,4 +1,4 @@
-"""HA Crash Monitor 0.5.0 | Op een tweede computer uitvoeren met Python 3.10+.
+"""HA Crash Monitor 0.5.1 | Op een tweede computer uitvoeren met Python 3.10+.
 
 Alleen voor een vertrouwd thuisnetwerk. De controles blijven draaien als de
 HA-host stopt. De koppelcode is privé. Deel uitsluitend de diagnose-ZIP.

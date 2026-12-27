@@ -103,9 +103,72 @@ function storagePanel(d) {
   root.append(el('p',[visibility,journal,data].join(' · '),'muted'));
 }
 
+function databasePanel(db) {
+  if (!db) return;
+  const report = db.recovery;
+  const checks = {ok:'Controle geslaagd',pending:'Controle gepland',incomplete:'Controle onvolledig',damaged:'Schade vastgesteld'};
+  const title = {ok:'Database',recovered:'Nieuwe database actief',recovering:'Bezig met herstellen',paused:'Opslag gepauzeerd'};
+  const message = [];
+  if (db.state === 'paused') {
+    message.push('Databaseopslag gepauzeerd. De live bewaking draait zonder nieuwe metingen te bewaren.',
+      'Controleer de vrije ruimte en de opslag. Maak een externe back-up en herstart daarna de app.');
+  } else if (db.state === 'recovering') {
+    message.push('Database beschadigd. De monitor probeert de historie over te nemen in een nieuwe database.');
+  } else if (report) {
+    message.push('Database vervangen op '+when(report.ts)+'. Het origineel is bewaard.',
+      fmt(report.copied?.samples || 0)+' metingen overgenomen. De historie kan onvolledig zijn.',
+      'Controleer je externe back-up en de opslag van de host.');
+    if (report.limit) message.push(report.limit === 'time' ? 'De hersteltijd is verstreken.' : 'De opslaggrens is bereikt.');
+  }
+  if (db.check === 'incomplete') message.push('De laatste databasecontrole kon niet worden afgerond.');
+  const alert = $('db-alert');
+  alert.hidden = !message.length;
+  alert.textContent = message.join(' ');
+  $('db-label').textContent = [title[db.state], checks[db.check],db.checked_at ? when(db.checked_at) : null].filter(Boolean).join(' · ');
+  const info = $('db-info');
+  info.replaceChildren();
+  info.append(el('p','SQLite '+db.sqlite+' · '+(db.state === 'paused' ? 'Opslag niet beschikbaar' : 'Actief in /data/'+db.active)));
+  if (db.error) info.append(el('p','Opslagfout · '+db.error));
+  if (report) {
+    info.append(el('p','Bewaard in /data/'+report.source+' · '+report.reason));
+    info.append(el('p','Overgenomen · '+fmt(report.copied?.events || 0)+' gebeurtenissen · '+
+      fmt(report.copied?.archive || 0)+' archiefuren · '+fmt(report.copied?.smart_points || 0)+' SMART-metingen'));
+    if (report.unreadable?.length) info.append(el('p','Leesfouten in '+report.unreadable.join(', ')));
+    if (report.skipped) info.append(el('p',fmt(report.skipped)+' ongeldige records overgeslagen.'));
+  }
+}
+
+function memoryPanel(data) {
+  const d = data || {}, root = $('ram-info'), cards = $('ram-modules');
+  root.replaceChildren();
+  cards.replaceChildren();
+  const amount = n => n == null ? 'onbekend' : gib(n);
+  const count = d.slots ? (d.populated == null ? d.slots+' sleuven · bezetting onbekend' :
+      d.populated+' van '+d.slots+' sleuven bezet') : 'Aantal sleuven onbekend';
+  root.append(el('strong',count), el('p','Capaciteit volgens modules · '+amount(d.module_bytes)+
+    '  /  Bij opstarten · '+amount(d.boot_bytes)+'  /  Bruikbaar in Linux · '+amount(d.usable_bytes)));
+  for (const note of d.warnings || []) root.append(el('p',note,'notice'));
+  if (!d.modules?.length) root.append(el('p','Geen gegevens per module beschikbaar. Het aantal bezette sleuven zegt niets over de capaciteit.','muted'));
+  for (const m of d.modules || []) {
+    const card = el('article',undefined,'drive'), head = el('div',undefined,'drive-head');
+    const size = m.present === false ? 'Leeg' : m.size_bytes ? gib(m.size_bytes) : 'Capaciteit onbekend';
+    head.append(el('strong',m.locator || 'Sleuf '+(m.index+1)),el('span',size,'drive-status '+(m.size_bytes?'ok':'pending')));
+    card.append(head);
+    if (m.present !== false) {
+      card.append(el('p',[m.manufacturer,m.part].filter(Boolean).join(' · ') || 'Fabrikant en typenummer onbekend'));
+      const speed = m.configured_mts ? fmt(m.configured_mts,' MT/s ingesteld') : m.rated_mts ? fmt(m.rated_mts,' MT/s nominaal') : '';
+      card.append(el('p',[m.type,speed].filter(Boolean).join(' · '),'muted'));
+    }
+    cards.append(card);
+  }
+  if (d.modules?.length) root.append(el('p','De firmware meldt de modulegegevens. Een deel van het RAM kan voor hardware gereserveerd zijn.','muted'));
+}
+
 function advanced(d) {
   const s = d.sample || {};
   storagePanel(d);
+  memoryPanel(d.memory);
+  databasePanel(d.database);
   const mem=$('advancedmem');mem.replaceChildren();for(const line of ['OOM-teller (hostboot): '+fmt(s.oom_kill),'Meetinterval: '+fmt(d.effective_interval,' s'),'Noodbeveiliging: '+d.guard,'Externe heartbeat: '+(d.external?.heartbeat||'onbekend'),'Externe foutregistratie: '+(d.external?.events||'onbekend')+' · wachtrij '+fmt(d.external?.queued)+' · vervallen '+fmt(d.external?.dropped)])mem.append(el('p',line));const growth=$('growth');growth.replaceChildren();if(!s.host_pid_visible){growth.append(el('p','Hostprocessen niet zichtbaar.'));return}for(const p of [...new Map([...(s.ffmpeg||[]),...(s.top||[])].map(p=>[p.pid,p])).values()])growth.append(el('p',p.label+' · PID '+p.pid+' · piek '+fmt(p.peak_mib,' MiB')+' · swap '+fmt(p.swap_mib,' MiB')+' · groei '+fmt(p.growth_window_mib,' MiB')+' / '+fmt(p.growth_window_s,' s')+' · leeftijd '+fmt(p.age_s,' s')+' · ouder '+(p.parent_name||'—')));}
 for(const [id,other,view,hide] of [['usbtab','memtab','usbview','memview'],['memtab','usbtab','memview','usbview']])$(id).addEventListener('click',()=>{$(view).hidden=false;$(hide).hidden=true;$(id).setAttribute('aria-pressed','true');$(other).setAttribute('aria-pressed','false')});
 async function storageEvents(){const data=await api('api/storage-events');smartAlerts(data.events);const usb=$('usbevents'), counts=$('usbcounts');usb.replaceChildren();counts.replaceChildren();for(const key of ['usb_reset','usb_power','usb_disconnect','usb_timeout','uas_error','disk_error','filesystem_error','disk_readonly','disk_latency','smart_failure','smart_increase','usb_speed_drop'])counts.append(el('p',(kinds[key]||key)+': '+(data.counts[key]||0)+' geregistreerd'));for(const e of data.events.slice(0,30)){const p=el('p',when(e.ts)+' · '+(kinds[e.kind]||e.kind)+' · '+e.detail+' ');const b=el('button','Rapport JSON');b.addEventListener('click',()=>download('api/report/'+e.id,'crashrapport-'+e.id+'.json',true));p.append(b);usb.append(p)}if(!usb.children.length)usb.append(el('p','Geen opgeslagen USB-/opslagmeldingen. Dit is geen bewijs dat er geen fouten waren.','muted'));}
@@ -252,6 +315,7 @@ refresh();
 
 // Independent status request. No database or report rendering in this path.
 function drawWatch(data) {
+  databasePanel(data.database);
   const clock = t => t ? new Date(t*1000).toLocaleTimeString('nl-NL',{timeZone:'Europe/Amsterdam'}) : '—';
   const latest = data.latest || {};
   const outside = data.witness;

@@ -88,6 +88,22 @@ function testDiskCards() {
   const source = fs.readFileSync(path.join(__dirname,'../ha_crash_monitor/dashboard.js'),'utf8');
   vm.runInNewContext(source,ctx);
   const text = node => [String(node.textContent),...node.children.map(text)].join(' ');
+  ctx.memoryPanel({slots:2,populated:2,boot_bytes:3598724*1024,usable_bytes:3.3*2**30,modules:[]});
+  assert.match(text(nodes.get('ram-info')),/2 van 2 sleuven bezet/);
+  assert.match(text(nodes.get('ram-info')),/volgens modules · onbekend/);
+  assert.match(text(nodes.get('ram-info')),/Geen gegevens per module/);
+  ctx.memoryPanel({slots:2,populated:2,modules:[{index:0,locator:'DIMM1',present:false},
+    {index:1,locator:'DIMM2',part:'TestRAM',size_bytes:8*2**30,configured_mts:1333}]});
+  assert.match(text(nodes.get('ram-modules')),/DIMM1.*Leeg.*DIMM2.*8 GiB.*TestRAM.*MT\/s/);
+  ctx.databasePanel({state:'paused',check:'damaged',error:'SQLITE_IOERR'});
+  assert.equal(nodes.get('db-alert').hidden,false);
+  assert.match(text(nodes.get('db-alert')),/gepauzeerd/);
+  ctx.databasePanel({state:'recovered',check:'ok',recovery:{
+    ts:1700000000,source:'monitor.sqlite3',reason:'SQLITE_CORRUPT',copied:{samples:117},unreadable:['samples']}});
+  assert.match(text(nodes.get('db-alert')),/origineel is bewaard.*117 metingen/);
+  assert.match(text(nodes.get('db-info')),/Leesfouten in samples/);
+  ctx.databasePanel({state:'ok',check:'ok'});
+  assert.equal(nodes.get('db-alert').hidden,true);
   const device = {device:'sdb',model:'Generic',transport:'usb',port:'6-2',product:'USB-SATA',speed_mbps:5000};
   const state = {state:'ok',devices:[{device:'sda',model:'Disk A',transport:'sata'},device],
     smart_mode:'auto',data_read_only:false,smart_drives:[
